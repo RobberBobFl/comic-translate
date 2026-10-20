@@ -65,8 +65,21 @@ class TextRenderingPage(QtWidgets.QWidget):
         )
         self.favorites_only_checkbox.toggled.connect(self._on_favorites_only_changed)
 
+        # Smart Bubble Layout (Experimental)
+        self.smart_bubble_layout_checkbox = MCheckBox(self.tr("Smart Bubble Layout (Experimental)"))
+        self.smart_bubble_layout_checkbox.setToolTip(
+            self.tr("Fit text lines to the contour and center of the speech bubble instead of a fixed rectangle (Russian/spaced languages).")
+        )
+        settings = QSettings("ComicLabs", "ComicTranslate")
+        settings.beginGroup("text_rendering")
+        saved_smart = settings.value("smart_bubble_layout", False, type=bool)
+        settings.endGroup()
+        self.smart_bubble_layout_checkbox.setChecked(bool(saved_smart))
+        self.smart_bubble_layout_checkbox.toggled.connect(self._on_smart_bubble_layout_changed)
+
         layout.addWidget(self.uppercase_checkbox)
         layout.addWidget(self.favorites_only_checkbox)
+        layout.addWidget(self.smart_bubble_layout_checkbox)
         layout.addSpacing(10)
         layout.addLayout(font_layout)
         layout.addSpacing(10)
@@ -80,3 +93,9 @@ class TextRenderingPage(QtWidgets.QWidget):
         settings.setValue("show_favorites_only", bool(checked))
         settings.endGroup()
         self.favorites_only_changed.emit(bool(checked))
+
+    def _on_smart_bubble_layout_changed(self, checked: bool):
+        settings = QSettings("ComicLabs", "ComicTranslate")
+        settings.beginGroup("text_rendering")
+        settings.setValue("smart_bubble_layout", bool(checked))
+        settings.endGroup()

@@ -1,4 +1,4 @@
-﻿import os
+import os
 from PySide6 import QtWidgets
 from PySide6 import QtCore
 
@@ -242,6 +242,7 @@ class SettingsPageUI(QtWidgets.QWidget):
         self.font_browser = self.text_rendering_page.font_browser
         self.uppercase_checkbox = self.text_rendering_page.uppercase_checkbox
         self.favorites_only_checkbox = self.text_rendering_page.favorites_only_checkbox
+        self.smart_bubble_layout_checkbox = self.text_rendering_page.smart_bubble_layout_checkbox
 
         # Export
         self.raw_text_checkbox = self.export_page.raw_text_checkbox

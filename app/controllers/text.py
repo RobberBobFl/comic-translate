@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 
 def fit_and_center_text_item(text_item: "TextBlockItem", bw: float, bh: float,
                              min_font: float, alignment, max_font: float = 0.0) -> None:
+    if getattr(text_item, "_is_smart_layout", False):
+        return
     """Shrink the font (if needed) so the wrapped text fits ``bw`` x ``bh``, then
     grow it back up to ``max_font`` when the box has spare room (so re-translated
     text fills the bubble instead of staying at a stale small size), and
@@ -227,39 +229,49 @@ class TextController:
         # the tight text-line box: bubbles keep their xyxy at the bubble's top,
         # so using it would pin the text to the top. render_box_for_block returns
         # the (shrunk) bubble box for bubble text and falls back to xyxy otherwise.
-        bx, by, bw, bh = render_box_for_block(blk, getattr(self.main, 'blk_list', None))
-        properties.position = (bx, by)
+        layout_info = getattr(blk, "_render_layout_info", None)
+        is_smart = bool(layout_info and layout_info.get("is_smart"))
 
-        # Widen the text document to the block width so the user's alignment
-        # (default: center) centers the text inside the bubble instead of
-        # pinning it to the block's top-left. This now applies to every
-        # non-vertical block (including rotated ones), so the text wraps to the
-        # bubble width and can be centered vertically regardless of angle.
-        if not vertical:
+        if is_smart:
+            bx, by = layout_info["position"]
+            bw = layout_info["width"]
+            bh = layout_info["height"]
+            properties.position = (bx, by)
             properties.width = bw
+            properties.v_margin = 0.0
+        else:
+            bx, by, bw, bh = render_box_for_block(blk, getattr(self.main, 'blk_list', None))
+            properties.position = (bx, by)
+            if not vertical:
+                properties.width = bw
 
-        text_item = self.main.image_viewer.add_text_item(properties)
-        text_item.set_plain_text(text)
-        # The spacing change handlers re-fit an existing item against the same
-        # box, so keep the render geometry on the item itself (not just on
-        # properties, which TextFormatCommand snapshots separately).
-        text_item._render_box = (bx, by, bw, bh)
+        self._suspend_text_command = True
+        try:
+            text_item = self.main.image_viewer.add_text_item(properties)
+            if is_smart:
+                text_item._is_smart_layout = True
+                text_item.document().defaultTextOption().setWrapMode(QTextOption.WrapMode.NoWrap)
+            text_item.set_plain_text(text)
+            text_item._render_box = (bx, by, bw, bh)
+        finally:
+            self._suspend_text_command = False
 
         # Vertically center the text inside the bubble and shrink the font if it
         # would overflow, so the translation sits in the middle of the bubble
         # for every block (rotated included). Vertical text is laid out by the
         # VerticalTextDocumentLayout, which centers it on its own axis.
         if not vertical and bw and bh:
-            # In fixed mode render_settings() already pinned min == max to the
-            # toolbar size, so honour that here too instead of the block's own
-            # min_font_size (which would let the text shrink anyway).
-            if render_settings.max_font_size > 0 and \
-               render_settings.min_font_size == render_settings.max_font_size:
-                min_font = float(render_settings.min_font_size)
-            else:
-                min_font = max(1.0, blk.min_font_size if blk.min_font_size > 0 else 4.0)
-            fit_and_center_text_item(text_item, bw, bh, min_font, alignment,
-                                     render_settings.max_font_size)
+            if not is_smart:
+                # In fixed mode render_settings() already pinned min == max to the
+                # toolbar size, so honour that here too instead of the block's own
+                # min_font_size (which would let the text shrink anyway).
+                if render_settings.max_font_size > 0 and \
+                   render_settings.min_font_size == render_settings.max_font_size:
+                    min_font = float(render_settings.min_font_size)
+                else:
+                    min_font = max(1.0, blk.min_font_size if blk.min_font_size > 0 else 4.0)
+                fit_and_center_text_item(text_item, bw, bh, min_font, alignment,
+                                         render_settings.max_font_size)
 
         # Update or append the block in the main controller's blk_list
         existing_idx = next(
@@ -1457,6 +1469,16 @@ class TextController:
             if new_blocks:
                 self._begin_render_macro()
 
+            image_rgb = None
+            if hasattr(self.main, "image_viewer") and self.main.image_viewer.hasPhoto():
+                try:
+                    image_rgb = self.main.image_viewer.get_image_array(include_patches=True)
+                except Exception:
+                    image_rgb = None
+
+            is_fixed_font = (min_font_size == max_font_size and max_font_size > 0)
+            smart_bubble = getattr(render_settings, "smart_bubble_layout", False)
+
             self.main.run_threaded(
                 manual_wrap, 
                 self.on_render_complete, 
@@ -1476,7 +1498,10 @@ class TextController:
                 max_font_size,
                 min_font_size,
                 render_settings.letter_spacing,
-                render_settings.word_spacing
+                render_settings.word_spacing,
+                image_rgb,
+                smart_bubble,
+                is_fixed_font,
             )
 
     def on_render_complete(self, rendered_image: np.ndarray):
@@ -1607,6 +1632,10 @@ class TextController:
         except (TypeError, ValueError):
             word_spacing = 0.0
 
+        smart_bubble_layout = False
+        if hasattr(self.main, "settings_page") and hasattr(self.main.settings_page, "ui") and hasattr(self.main.settings_page.ui, "smart_bubble_layout_checkbox"):
+            smart_bubble_layout = bool(self.main.settings_page.ui.smart_bubble_layout_checkbox.isChecked())
+
         return TextRenderingSettings(
             alignment_id = self.main.alignment_tool_group.get_dayu_checked(),
             font_family = self.main.font_dropdown.currentText(),
@@ -1624,4 +1653,5 @@ class TextController:
             direction = direction,
             letter_spacing = letter_spacing,
             word_spacing = word_spacing,
+            smart_bubble_layout = smart_bubble_layout,
         )

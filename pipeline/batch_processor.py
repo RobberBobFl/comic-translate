@@ -21,7 +21,7 @@ from modules.utils.pipeline_config import get_config
 from modules.utils.image_utils import generate_mask, get_smart_text_color
 from modules.utils.language_utils import get_language_code, is_no_space_lang
 from modules.utils.translator_utils import get_context_entries, get_raw_translation, get_raw_text, format_translations, is_renderable_translation
-from modules.rendering.render import get_best_render_area, pyside_word_wrap, is_vertical_block, render_box_for_block
+from modules.rendering.render import get_best_render_area, pyside_word_wrap, is_vertical_block, render_box_for_block, wrap_and_layout_block
 from modules.utils.device import resolve_device
 from modules.utils.exceptions import InsufficientCreditsException
 from app.path_materialization import ensure_path_materialized
@@ -517,48 +517,54 @@ class BatchProcessor:
                 # Determine if this block should use vertical rendering
                 vertical = is_vertical_block(blk, trg_lng_cd)
 
-                translation, font_size, rendered_width, rendered_height = pyside_word_wrap(
-                    translation, 
-                    font, 
-                    block_width, 
-                    block_height,
-                    line_spacing, 
-                    outline_width, 
-                    bold, 
-                    italic, 
-                    underline,
-                    alignment, 
-                    direction, 
-                    max_font_size, 
-                    min_font_size,
-                    vertical,
-                    is_no_space_lang(trg_lng_cd),
-                    return_metrics=True
+                is_fixed_font = (min_font_size == max_font_size and max_font_size > 0)
+                smart_bubble_layout_enabled = getattr(render_settings, 'smart_bubble_layout', False)
+
+                proc_img = inpaint_input_img if (inpaint_input_img is not None and inpaint_input_img.size > 0) else image
+                rendered_text, font_size, rendered_width, rendered_height, render_box, item_v_margin, is_smart = wrap_and_layout_block(
+                    blk=blk,
+                    blk_list=blk_list,
+                    image_rgb=proc_img,
+                    image_path=image_path,
+                    font_family=font,
+                    line_spacing=line_spacing,
+                    outline_width=outline_width,
+                    bold=bold,
+                    italic=italic,
+                    underline=underline,
+                    alignment=alignment,
+                    direction=direction,
+                    max_font_size=max_font_size,
+                    min_font_size=min_font_size,
+                    target_lang_code=trg_lng_cd,
+                    smart_bubble_layout_enabled=smart_bubble_layout_enabled,
+                    is_fixed_font=is_fixed_font,
+                    letter_spacing=render_settings.letter_spacing,
+                    word_spacing=render_settings.word_spacing,
                 )
+
+                item_x, item_y = render_box[0], render_box[1]
+                item_width = rendered_width
+
+                blk._render_layout_info = {
+                    "is_smart": is_smart,
+                    "position": (item_x, item_y),
+                    "width": item_width,
+                    "height": rendered_height,
+                    "v_margin": item_v_margin,
+                    "font_size": font_size,
+                }
                 
                 # Display text if on current page  
                 if image_path == file_on_display:
-                    self.main_page.blk_rendered.emit(translation, font_size, blk, image_path)
+                    self.main_page.blk_rendered.emit(rendered_text, font_size, blk, image_path)
 
                 # Smart Color Override
                 font_color = get_smart_text_color(blk.font_color, setting_font_color)
 
-                # Use TextItemProperties for consistent text item creation.
-                # pyside_word_wrap was called with the block width, so
-                # rendered_height is the exact wrapped height at that width.
-                # Widen the document to the block width and vertically center
-                # the text via v_margin (every non-vertical block, rotated
-                # included). Vertical text keeps the rendered-size box.
-                if not vertical:
-                    item_width = block_width
-                    item_v_margin = max(0.0, (block_height - rendered_height) / 2.0)
-                else:
-                    item_width = rendered_width
-                    item_v_margin = 0.0
-
                 text_props = TextItemProperties(
-                    text=translation,
-                    plain_text=translation,
+                    text=rendered_text,
+                    plain_text=blk.translation,
                     font_family=font,
                     font_size=font_size,
                     text_color=font_color,
@@ -569,7 +575,7 @@ class BatchProcessor:
                     bold=bold,
                     italic=italic,
                     underline=underline,
-                    position=(x1, y1),
+                    position=(item_x, item_y),
                     rotation=blk.angle,
                     scale=1.0,
                     transform_origin=blk.tr_origin_point,
