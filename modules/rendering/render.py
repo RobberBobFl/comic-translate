@@ -1,5 +1,5 @@
 import numpy as np
-from typing import Tuple, List
+from typing import Tuple, List, Optional
 
 from PIL import Image, ImageFont, ImageDraw
 from PySide6.QtGui import QFont, QTextDocument,\
@@ -15,6 +15,10 @@ from app.ui.canvas.text.vertical_layout import VerticalTextDocumentLayout
 from modules.utils.language_utils import get_language_code, is_no_space_lang
 
 from dataclasses import dataclass
+import os
+import logging
+
+logger = logging.getLogger(__name__)
 
 # Fraction of the speech bubble reserved as empty margin around the text
 # (shrunk away from each side before fitting the font). Shared by every render
@@ -39,6 +43,7 @@ class TextRenderingSettings:
     direction: Qt.LayoutDirection
     letter_spacing: float = 0.0
     word_spacing: float = 0.0
+    smart_bubble_layout: bool = False
 
 def array_to_pil(rgb_image: np.ndarray):
     # Image is already in RGB format, just convert to PIL
@@ -477,6 +482,205 @@ def pyside_word_wrap(
 
     # return mutable_message, font_size
 
+def make_qt_text_measurer(font_family: str, bold: bool, italic: bool, underline: bool,
+                          outline_width: float, letter_spacing: float, word_spacing: float):
+    from PySide6.QtGui import QFontMetricsF
+    def measure(txt: str, font_sz: float) -> float:
+        effective_family = font_family.strip() if isinstance(font_family, str) and font_family.strip() else QApplication.font().family()
+        font = QFont(effective_family, font_sz)
+        font.setBold(bold)
+        font.setItalic(italic)
+        font.setUnderline(underline)
+        if letter_spacing != 0.0:
+            font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, letter_spacing)
+        if word_spacing != 0.0:
+            font.setWordSpacing(word_spacing)
+        fm = QFontMetricsF(font)
+        w = fm.horizontalAdvance(txt)
+        if outline_width > 0:
+            w += 2 * outline_width
+        return w
+
+    def get_line_height(font_sz: float, line_spacing: float) -> float:
+        effective_family = font_family.strip() if isinstance(font_family, str) and font_family.strip() else QApplication.font().family()
+        font = QFont(effective_family, font_sz)
+        font.setBold(bold)
+        font.setItalic(italic)
+        font.setUnderline(underline)
+        fm = QFontMetricsF(font)
+        lh = fm.lineSpacing() * line_spacing
+        if outline_width > 0:
+            lh += 2 * outline_width
+        return lh
+
+    return measure, get_line_height
+
+
+def wrap_and_layout_block(
+    blk: TextBlock,
+    blk_list: List[TextBlock],
+    image_rgb: Optional[np.ndarray],
+    image_path: str,
+    font_family: str,
+    line_spacing: float,
+    outline_width: float,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    alignment: Qt.AlignmentFlag,
+    direction: Qt.LayoutDirection,
+    max_font_size: int,
+    min_font_size: int,
+    target_lang_code: str,
+    smart_bubble_layout_enabled: bool = False,
+    is_fixed_font: bool = False,
+    letter_spacing: float = 0.0,
+    word_spacing: float = 0.0,
+) -> Tuple[str, float, float, float, Tuple[float, float, float, float], float, bool]:
+    """Unified entry point for block text wrapping and layout (GUI & Batch).
+
+    If smart_bubble_layout_enabled is True and all criteria match (unshared bubble,
+    non-vertical, spaced language, valid mask), solves DP layout on the bubble mask.
+    Otherwise gracefully falls back to legacy pyside_word_wrap.
+
+    Returns:
+        (rendered_text, font_size, rendered_width, rendered_height, (pos_x, pos_y, box_w, box_h), v_margin, is_smart)
+    """
+    bx, by, bw, bh = render_box_for_block(blk, blk_list)
+    vertical = is_vertical_block(blk, target_lang_code)
+    no_space = is_no_space_lang(target_lang_code)
+    translation = blk.translation or ""
+
+    def _run_legacy():
+        rendered_text, font_size, rend_w, rend_h = pyside_word_wrap(
+            translation,
+            font_family,
+            bw,
+            bh,
+            line_spacing,
+            outline_width,
+            bold,
+            italic,
+            underline,
+            alignment,
+            direction,
+            max_font_size,
+            min_font_size,
+            vertical,
+            no_space,
+            return_metrics=True,
+            letter_spacing=letter_spacing,
+            word_spacing=word_spacing,
+        )
+        if not vertical:
+            v_margin = max(0.0, (bh - rend_h) / 2.0)
+            item_w = bw
+        else:
+            v_margin = 0.0
+            item_w = rend_w
+        return (rendered_text, font_size, item_w, rend_h, (bx, by, item_w, bh), v_margin, False)
+
+    if not smart_bubble_layout_enabled:
+        return _run_legacy()
+
+    if _is_bubble_shared(blk, blk_list):
+        return _run_legacy()
+
+    if getattr(blk, "text_class", None) != "text_bubble" or getattr(blk, "bubble_xyxy", None) is None:
+        return _run_legacy()
+
+    if vertical or no_space or not translation or len(translation) <= 1:
+        return _run_legacy()
+
+    try:
+        from .smart_bubble_layout import smart_bubble_layout, GLOBAL_MASK_CACHE
+        from modules.bubble.recovery import recover_bubble
+        from modules.detection.utils.content import get_inpaint_mask
+
+        crop_entry = GLOBAL_MASK_CACHE.get(image_path, blk.bubble_xyxy, blk.xyxy)
+        if crop_entry is None:
+            if image_rgb is None or image_rgb.size == 0:
+                return _run_legacy()
+
+            text_xyxy = tuple(int(v) for v in blk.xyxy)
+            bubble_xyxy = tuple(int(v) for v in blk.bubble_xyxy)
+            text_mask = get_inpaint_mask(list(text_xyxy), image_rgb)
+            others = [tuple(int(v) for v in b.xyxy)
+                      for b in blk_list
+                      if b is not blk and tuple(int(v) for v in b.xyxy) != text_xyxy]
+
+            res = recover_bubble(image_rgb, text_xyxy, bubble_xyxy=bubble_xyxy,
+                                 text_mask=text_mask, other_texts=others)
+            if res is None or res.get("interior") is None or not res["interior"].any():
+                return _run_legacy()
+
+            full_mask = res["interior"]
+            GLOBAL_MASK_CACHE.put(image_path, blk.bubble_xyxy, blk.xyxy, full_mask)
+            crop_entry = GLOBAL_MASK_CACHE.get(image_path, blk.bubble_xyxy, blk.xyxy)
+
+        if crop_entry is None:
+            return _run_legacy()
+
+        ox, oy, cropped_mask = crop_entry
+        if cropped_mask is None or not cropped_mask.any():
+            return _run_legacy()
+
+        is_russian = bool(target_lang_code and target_lang_code.lower().startswith("ru"))
+        measure_fn, get_lh_fn = make_qt_text_measurer(
+            font_family=font_family,
+            bold=bold,
+            italic=italic,
+            underline=underline,
+            outline_width=outline_width,
+            letter_spacing=letter_spacing,
+            word_spacing=word_spacing,
+        )
+
+        best_cand, _ = smart_bubble_layout(
+            text=translation,
+            interior_mask=cropped_mask,
+            measure_fn=measure_fn,
+            get_line_height_fn=get_lh_fn,
+            init_font_size=float(max_font_size),
+            min_font_size=float(min_font_size),
+            is_fixed_font=is_fixed_font,
+            is_russian=is_russian,
+            init_line_spacing=line_spacing,
+        )
+
+        if best_cand is None:
+            return _run_legacy()
+
+        rendered_text = best_cand.to_rendered_text()
+        chosen_font_size = best_cand.font_size
+        chosen_line_spacing = best_cand.line_spacing
+
+        line_widths = [measure_fn(line, chosen_font_size) for line in best_cand.lines]
+        max_line_w = max(line_widths) if line_widths else bw
+        lh = get_lh_fn(chosen_font_size, chosen_line_spacing)
+        total_h = len(best_cand.lines) * lh
+
+        cx_full = ox + best_cand.center_x
+        cy_full = oy + best_cand.center_y
+
+        item_width = max_line_w + 4.0
+        pos_x = cx_full - item_width / 2.0
+        pos_y = cy_full - total_h / 2.0
+
+        return (
+            rendered_text,
+            chosen_font_size,
+            item_width,
+            total_h,
+            (pos_x, pos_y, item_width, total_h),
+            0.0,
+            True
+        )
+    except Exception as e:
+        logger.warning("smart_bubble_layout failed: %s, falling back to legacy", e, exc_info=True)
+        return _run_legacy()
+
+
 def manual_wrap(
     main_page, 
     blk_list: List[TextBlock], 
@@ -492,43 +696,59 @@ def manual_wrap(
     init_font_size: int = 40, 
     min_font_size: int = 10,
     letter_spacing: float = 0.0,
-    word_spacing: float = 0.0
+    word_spacing: float = 0.0,
+    image_rgb: Optional[np.ndarray] = None,
+    smart_bubble_layout: bool = False,
+    is_fixed_font: bool = False,
 ):
-    
     target_lang = main_page.lang_mapping.get(main_page.t_combo.currentText(), None)
     trg_lng_cd = get_language_code(target_lang)
 
-    for blk in blk_list:
-        x1, y1, width, height = render_box_for_block(blk, blk_list)
+    # Load image from disk if not provided and path exists
+    if image_rgb is None and image_path and os.path.exists(image_path):
+        try:
+            import imkit as imk
+            image_rgb = imk.read_image(image_path)
+        except Exception:
+            image_rgb = None
 
+    for blk in blk_list:
         translation = blk.translation
         if not translation or len(translation) == 1:
             continue
 
-        vertical = is_vertical_block(blk, trg_lng_cd)
-
-        translation, font_size = pyside_word_wrap(
-            translation, 
-            font_family, 
-            width, 
-            height,
-            line_spacing, 
-            outline_width, 
-            bold, 
-            italic, 
-            underline,
-            alignment, 
-            direction, 
-            init_font_size, 
-            min_font_size,
-            vertical,
-            is_no_space_lang(trg_lng_cd),
-            False,
-            letter_spacing,
-            word_spacing
+        rendered_text, font_size, rend_w, rend_h, r_box, v_margin, is_smart = wrap_and_layout_block(
+            blk=blk,
+            blk_list=blk_list,
+            image_rgb=image_rgb,
+            image_path=image_path,
+            font_family=font_family,
+            line_spacing=line_spacing,
+            outline_width=outline_width,
+            bold=bold,
+            italic=italic,
+            underline=underline,
+            alignment=alignment,
+            direction=direction,
+            max_font_size=init_font_size,
+            min_font_size=min_font_size,
+            target_lang_code=trg_lng_cd,
+            smart_bubble_layout_enabled=smart_bubble_layout,
+            is_fixed_font=is_fixed_font,
+            letter_spacing=letter_spacing,
+            word_spacing=word_spacing,
         )
-        
-        main_page.blk_rendered.emit(translation, font_size, blk, image_path)
+
+        blk._render_layout_info = {
+            "is_smart": is_smart,
+            "position": (r_box[0], r_box[1]),
+            "width": rend_w,
+            "height": rend_h,
+            "v_margin": v_margin,
+            "font_size": font_size,
+        }
+
+        main_page.blk_rendered.emit(rendered_text, font_size, blk, image_path)
 
 
 
