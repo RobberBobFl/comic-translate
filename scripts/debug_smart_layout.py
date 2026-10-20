@@ -46,10 +46,91 @@ from modules.rendering.render import (
     render_box_for_block,
     is_vertical_block,
     is_no_space_lang,
+    wrap_and_layout_block,
 )
 from modules.utils.textblock import TextBlock
 import modules.bubble.recovery as br
 from modules.detection.utils.content import get_inpaint_mask
+from app.ui.canvas.save_renderer import ImageSaveRenderer
+from app.ui.canvas.text_item import TextBlockItem
+from app.ui.canvas.text.text_item_properties import set_center_v_margin
+from PySide6.QtGui import QColor, QTextOption
+from PySide6.QtCore import QPointF
+
+
+def render_fixture_page(fixture_dir: str, rgb: np.ndarray, blocks_data: list, is_smart: bool) -> np.ndarray:
+    """Render full page using real Qt offscreen (ImageSaveRenderer) with TextBlockItem."""
+    renderer = ImageSaveRenderer(rgb)
+    tb_objects = []
+    for b in blocks_data:
+        tb = TextBlock(
+            text_bbox=b.get("xyxy") or [0, 0, 10, 10],
+            bubble_bbox=b.get("bubble_xyxy"),
+            text_class=b.get("text_class", "text_bubble"),
+        )
+        tb.translation = b.get("translation", "")
+        tb_objects.append(tb)
+
+    for b, tb in zip(blocks_data, tb_objects):
+        translation = b.get("translation", "")
+        if not translation or len(translation.strip()) <= 1:
+            continue
+
+        font_family = b.get("font_family", "NM Shonen 2")
+        font_size = b.get("font_size", 16)
+        line_spacing = float(b.get("line_spacing", 1.0))
+        outline_width = float(b.get("outline_width", 1.4))
+        is_fixed = bool(b.get("is_fixed_font", True))
+        min_font = int(b.get("min_font_size", 16))
+        max_font = int(b.get("max_font_size", 16))
+        target_lang = b.get("target_lang_code", "ru")
+
+        rendered_text, chosen_font, rend_w, rend_h, r_box, v_margin, used_smart = wrap_and_layout_block(
+            blk=tb,
+            blk_list=tb_objects,
+            image_rgb=rgb,
+            image_path=os.path.join(fixture_dir, "page.png"),
+            font_family=font_family,
+            line_spacing=line_spacing,
+            outline_width=outline_width,
+            bold=False,
+            italic=False,
+            underline=False,
+            alignment=Qt.AlignmentFlag.AlignCenter,
+            direction=Qt.LayoutDirection.LeftToRight,
+            max_font_size=max_font,
+            min_font_size=min_font,
+            target_lang_code=target_lang,
+            smart_bubble_layout_enabled=is_smart,
+            is_fixed_font=is_fixed,
+        )
+
+        pos_x, pos_y = r_box[0], r_box[1]
+
+        item = TextBlockItem(
+            text=rendered_text,
+            font_family=font_family,
+            font_size=chosen_font,
+            render_color=QColor("#000000"),
+            alignment=Qt.AlignmentFlag.AlignCenter,
+            line_spacing=line_spacing,
+            outline_color=QColor("#FFFFFF") if outline_width > 0 else None,
+            outline_width=outline_width,
+            direction=Qt.LayoutDirection.LeftToRight,
+        )
+        item.set_text(rendered_text, rend_w)
+        item.setPos(QPointF(pos_x, pos_y))
+        if v_margin > 0:
+            set_center_v_margin(item.document(), v_margin)
+        if used_smart:
+            item._is_smart_layout = True
+            opt = item.document().defaultTextOption()
+            opt.setWrapMode(QTextOption.WrapMode.NoWrap)
+            item.document().setDefaultTextOption(opt)
+        item.update()
+        renderer.scene.addItem(item)
+
+    return renderer.render_to_image()
 
 
 def _calculate_4way_gaps(
@@ -137,6 +218,19 @@ def run_fixture(fixture_dir: str):
         )
         tb.translation = b.get("translation", "")
         tb_objects.append(tb)
+
+    # Render render_classic.png and render_smart.png using Qt offscreen
+    print("Rendering render_classic.png via Qt offscreen...")
+    classic_rgb = render_fixture_page(fixture_dir, rgb, blocks_data, is_smart=False)
+    classic_path = os.path.join(fixture_dir, "render_classic.png")
+    cv2.imwrite(classic_path, cv2.cvtColor(classic_rgb, cv2.COLOR_RGB2BGR))
+    print(f"Saved: {classic_path}")
+
+    print("Rendering render_smart.png via Qt offscreen...")
+    smart_rgb = render_fixture_page(fixture_dir, rgb, blocks_data, is_smart=True)
+    smart_path = os.path.join(fixture_dir, "render_smart.png")
+    cv2.imwrite(smart_path, cv2.cvtColor(smart_rgb, cv2.COLOR_RGB2BGR))
+    print(f"Saved: {smart_path}")
 
     full_page_overlay = rgb.copy()
 

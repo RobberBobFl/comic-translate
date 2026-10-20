@@ -142,7 +142,25 @@ def get_mask_profile(mask: np.ndarray) -> Tuple[Optional[Tuple[float, float]], D
     # Find center via distance transform (center of maximal inscribed disk)
     dt = cv2.distanceTransform((mask > 0).astype(np.uint8), cv2.DIST_L2, 5)
     max_idx = np.unravel_index(np.argmax(dt), dt.shape)
-    cy, cx = float(max_idx[0]), float(max_idx[1])
+    cy_dt, cx_dt = float(max_idx[0]), float(max_idx[1])
+    max_radius = float(dt[max_idx])
+
+    # Also compute centroid (moments) of the mask
+    M = cv2.moments((mask > 0).astype(np.uint8))
+    if M["m00"] > 0:
+        cx_mom = float(M["m10"] / M["m00"])
+        cy_mom = float(M["m01"] / M["m00"])
+        mom_y = int(np.clip(round(cy_mom), 0, mask.shape[0] - 1))
+        mom_x = int(np.clip(round(cx_mom), 0, mask.shape[1] - 1))
+        # If centroid is well inside the interior (clearance >= 70% of max radius),
+        # use a centroid-dominant blend to avoid tail/oval skew while remaining deep inside:
+        if max_radius > 0 and dt[mom_y, mom_x] >= 0.70 * max_radius:
+            cx = 0.80 * cx_mom + 0.20 * cx_dt
+            cy = 0.80 * cy_mom + 0.20 * cy_dt
+        else:
+            cx, cy = cx_dt, cy_dt
+    else:
+        cx, cy = cx_dt, cy_dt
 
     H, W = mask.shape
     row_intervals: Dict[int, Tuple[int, int]] = {}
@@ -276,27 +294,53 @@ def get_syllable_hyphenations(word: str) -> list[tuple[str, str]]:
 def prepare_tokens_with_glue(text: str, is_russian: bool = True) -> list[str]:
     """Tokenize text into words, respecting Russian glue rules.
     
-    Glue rules for Russian:
-    - Prepositions & conjunctions (в, на, и, к, с, ...) cannot end a line (glued to next word with NBSP).
-    - Em-dash (—) and dash glued to previous word.
-    - Punctuation (!, ?, ..., :, ;, ,, .) glued to previous word.
+    Glue rules:
+    - Normalizes leading spaces before ? ! . , ; : …
+    - Punctuation tokens (!, ?, ..., :, ;, ,, .) glued directly to previous word (NO leading space).
+    - Em-dash (—), en-dash (–), and spaced hyphen (-) glued to previous word (dash stays on previous line).
+    - Prepositions & short conjunctions in Russian (в, на, и, к, с, ...) cannot end a line (glued to next word).
     """
-    # Normalize newlines and consecutive spaces
-    clean = re.sub(r"\s+", " ", text).strip()
+    # 1. Normalize spaces before punctuation and collapse multiple spaces
+    clean = re.sub(r"\s+([?!.,;:…])", r"\1", text)
+    clean = re.sub(r"[ \t]+", " ", clean).strip()
     if not clean:
         return []
 
     raw_tokens = clean.split(" ")
     if not is_russian:
-        return raw_tokens
+        # Even for non-Russian, ensure isolated punctuation is attached without space
+        glued_non_ru: list[str] = []
+        for tok in raw_tokens:
+            if tok in {"!", "?", "...", "…", ":", ";", ",", "."}:
+                if glued_non_ru:
+                    glued_non_ru[-1] = glued_non_ru[-1] + tok
+                else:
+                    glued_non_ru.append(tok)
+            elif tok in {"—", "–", "-"}:
+                if glued_non_ru:
+                    glued_non_ru[-1] = glued_non_ru[-1] + " " + tok
+                else:
+                    glued_non_ru.append(tok)
+            else:
+                glued_non_ru.append(tok)
+        return glued_non_ru
 
     glued_tokens: list[str] = []
     i = 0
     while i < len(raw_tokens):
         token = raw_tokens[i]
 
-        # Em-dash or punctuation floating alone -> glue to previous token
-        if token in {"—", "–", "-", "!", "?", "...", "…", ":", ";", ",", "."}:
+        # Isolated punctuation -> glue directly to previous token WITHOUT space
+        if token in {"!", "?", "...", "…", ":", ";", ",", "."}:
+            if glued_tokens:
+                glued_tokens[-1] = glued_tokens[-1] + token
+            else:
+                glued_tokens.append(token)
+            i += 1
+            continue
+
+        # Dash or em-dash floating alone -> glue to previous token WITH space
+        if token in {"—", "–", "-"}:
             if glued_tokens:
                 glued_tokens[-1] = glued_tokens[-1] + " " + token
             else:
@@ -493,6 +537,9 @@ def evaluate_candidate(
     line_spacing: float,
     margin: int,
     step_name: str,
+    mask_w: float = 100.0,
+    mask_h: float = 100.0,
+    lh: float = 20.0,
 ) -> LayoutCandidate:
     """Evaluate quality metrics for a layout candidate."""
     fits = all(info["width"] <= info["avail_width"] for info in lines_info)
@@ -515,11 +562,44 @@ def evaluate_candidate(
     overflow_w = sum(max(0.0, info["width"] - info["avail_width"]) for info in lines_info)
     ink_outside_ratio = (overflow_w / total_w) if total_w > 0 else 0.0
 
-    # Total score (lower is better)
+    # Base cost: normalized sum of squared slacks
     base_cost = sum(((max(0.0, s) / max(1.0, info["avail_width"])) ** 2) for s, info in zip(slacks, lines_info))
+
+    # Aspect ratio harmony:
+    text_w = max((info["width"] for info in lines_info), default=1.0)
+    text_h = len(lines) * lh
+    ar_text = text_w / max(1.0, text_h)
+    ar_bubble = mask_w / max(1.0, mask_h)
+    ar_diff = abs(ar_text - ar_bubble) / max(ar_text, ar_bubble)
+    ar_penalty = ar_diff * 4.0
+
+    # Clearance penalty: penalize text getting within 8px of the boundary
+    min_gap = (min(slacks) / 2.0) if slacks else 0.0
+    gap_penalty = max(0.0, 8.0 - min_gap) * 5.0
+
+    # Penalty for isolated tiny single-word lines (e.g. "Ты" or "Я" alone on a line)
+    isolated_word_penalty = 0.0
+    for l in lines:
+        words = l.strip().split()
+        if len(words) == 1 and len(words[0].rstrip("?!.,;…")) <= 3:
+            isolated_word_penalty += 8.0
+
+    # Preference for fewer lines: wide bubbles get wider lines, fewer rows
+    line_count_cost = len(lines) * 0.40
+
     overflow_penalty = overflow_w * PENALTY_OVERFLOW_PER_PX
     hyphen_penalty = hyphen_count * PENALTY_HYPHEN
-    total_score = base_cost + overflow_penalty + hyphen_penalty + roughness * PENALTY_ROUGHNESS + symmetry * PENALTY_ASYMMETRY
+    total_score = (
+        base_cost
+        + overflow_penalty
+        + hyphen_penalty
+        + roughness * PENALTY_ROUGHNESS
+        + symmetry * PENALTY_ASYMMETRY
+        + ar_penalty
+        + gap_penalty
+        + isolated_word_penalty
+        + line_count_cost
+    )
 
     return LayoutCandidate(
         lines=lines,
@@ -554,13 +634,16 @@ def smart_bubble_layout(
 ) -> Tuple[Optional[LayoutCandidate], list[LayoutCandidate]]:
     """Main entry point for smart bubble layout (pure logic).
     
-    Tries the step ladder:
-      Step A: pad=3px, no hyphenation
-      Step B: shrink font up to 15% (if not fixed)
-      Step C: enable hyphenation (if Russian)
-      Step D: pad=1px
-      Step E: reduce line_spacing to MIN_LINE_SPACING (0.85)
-      Step F: overflow fallback / reduce to min_font
+    Comfort-First Ladder:
+      1. Primary steps: base_pad = ~10-12% of min(mask_w, mask_h) (clamped [8, 24] px).
+         - Step A: base_pad, initial font, initial spacing, no hyphens
+         - Step B: base_pad, gentle font reduction (-10%, -20%)
+         - Step C: base_pad, enable hyphenation (if Russian)
+      2. Emergency steps (triggered ONLY if no candidate fits in primary steps):
+         - Step D: pad 3px, font shrink
+         - Step E: pad 1px
+         - Step F: line_spacing 0.85
+         - Step G: reduction down to min_font_size
     """
     if interior_mask is None or not interior_mask.any() or not text.strip():
         return None, []
@@ -570,165 +653,184 @@ def smart_bubble_layout(
     if not tokens:
         return None, []
 
-    # Ladder configurations to evaluate
-    ladder_steps = []
-    
-    # Step A: 3px pad, original font, original spacing, no hyphens
-    ladder_steps.append({
-        "name": "Step A (pad 3px)",
-        "pad": PAD_STEP_A,
+    ys, xs = np.where(interior_mask > 0)
+    mask_w = float(xs.max() - xs.min() + 1)
+    mask_h = float(ys.max() - ys.min() + 1)
+    min_dim = min(mask_w, mask_h)
+
+    # Base padding: ~10-12% of min(mask_w, mask_h), clamped between 8 and 24 px
+    base_pad = int(round(np.clip(0.11 * min_dim, 8.0, 24.0)))
+
+    primary_steps = []
+    # Step A: comfort padding, initial font, initial spacing, no hyphens
+    primary_steps.append({
+        "name": f"Step A (comfort pad {base_pad}px)",
+        "pad": base_pad,
         "font_size": init_font_size,
         "line_spacing": init_line_spacing,
         "hyphen": False,
     })
 
-    # Step B: shrink font by up to 15% before hyphens (only if not fixed)
+    # Step B: gentle font reduction with base_pad (only if not fixed)
     if not is_fixed_font:
-        b_font = max(min_font_size, init_font_size * FONT_SHRINK_LIMIT)
-        if b_font < init_font_size:
-            ladder_steps.append({
-                "name": "Step B (font -15%)",
-                "pad": PAD_STEP_A,
-                "font_size": b_font,
-                "line_spacing": init_line_spacing,
-                "hyphen": False,
-            })
+        for shrink in [0.90, 0.80]:
+            f_sz = round(max(min_font_size, init_font_size * shrink), 1)
+            if f_sz < init_font_size:
+                primary_steps.append({
+                    "name": f"Step B (font {f_sz:.1f}px)",
+                    "pad": base_pad,
+                    "font_size": f_sz,
+                    "line_spacing": init_line_spacing,
+                    "hyphen": False,
+                })
 
-    # Step C: enable hyphenation
+    # Step C: enable hyphenation with base_pad
     if is_russian:
-        ladder_steps.append({
-            "name": "Step C (hyphenation)",
-            "pad": PAD_STEP_A,
-            "font_size": init_font_size if is_fixed_font else max(min_font_size, init_font_size * FONT_SHRINK_LIMIT),
+        primary_steps.append({
+            "name": f"Step C (hyphenation, pad {base_pad}px)",
+            "pad": base_pad,
+            "font_size": init_font_size if is_fixed_font else round(max(min_font_size, init_font_size * 0.85), 1),
             "line_spacing": init_line_spacing,
             "hyphen": True,
         })
 
-    # Step D: pad 1px
-    ladder_steps.append({
-        "name": "Step D (pad 1px)",
-        "pad": PAD_STEP_D,
-        "font_size": init_font_size if is_fixed_font else max(min_font_size, init_font_size * FONT_SHRINK_LIMIT),
+    # Emergency steps (triggered ONLY if no candidate fits in primary steps)
+    emergency_steps = []
+    em_pad = max(3, base_pad // 2)
+    emergency_steps.append({
+        "name": f"Step D (emergency pad {em_pad}px)",
+        "pad": em_pad,
+        "font_size": init_font_size if is_fixed_font else round(max(min_font_size, init_font_size * 0.75), 1),
         "line_spacing": init_line_spacing,
         "hyphen": is_russian,
     })
-
-    # Step E: line spacing reduction
-    if init_line_spacing > MIN_LINE_SPACING:
-        ladder_steps.append({
-            "name": "Step E (line spacing 0.85)",
-            "pad": PAD_STEP_D,
-            "font_size": init_font_size if is_fixed_font else max(min_font_size, init_font_size * FONT_SHRINK_LIMIT),
-            "line_spacing": MIN_LINE_SPACING,
-            "hyphen": is_russian,
-        })
-
-    # Step F: further font size reduction if not fixed
+    emergency_steps.append({
+        "name": "Step E (emergency pad 1px)",
+        "pad": 1,
+        "font_size": init_font_size if is_fixed_font else round(max(min_font_size, init_font_size * 0.75), 1),
+        "line_spacing": init_line_spacing,
+        "hyphen": is_russian,
+    })
+    emergency_steps.append({
+        "name": "Step F (emergency spacing 0.85)",
+        "pad": 1,
+        "font_size": init_font_size if is_fixed_font else round(max(min_font_size, init_font_size * 0.75), 1),
+        "line_spacing": MIN_LINE_SPACING,
+        "hyphen": is_russian,
+    })
     if not is_fixed_font:
-        for f in np.linspace(max(min_font_size, init_font_size * FONT_SHRINK_LIMIT - 1.0), min_font_size, 4):
-            ladder_steps.append({
-                "name": f"Step F (font {f:.1f})",
-                "pad": PAD_STEP_D,
-                "font_size": float(f),
+        for f in np.linspace(max(min_font_size, init_font_size * 0.70), min_font_size, 3):
+            f_round = round(float(f), 1)
+            emergency_steps.append({
+                "name": f"Step G (emergency font {f_round:.1f})",
+                "pad": 1,
+                "font_size": f_round,
                 "line_spacing": MIN_LINE_SPACING,
                 "hyphen": is_russian,
             })
 
-    # Try steps in order
-    best_candidate: Optional[LayoutCandidate] = None
+    def _eval_steps(step_list):
+        nonlocal candidates
+        best_cand = None
+        for step in step_list:
+            pad = step["pad"]
+            font_sz = step["font_size"]
+            l_spacing = step["line_spacing"]
+            allow_hyphen = step["hyphen"]
+            step_name = step["name"]
 
-    for step in ladder_steps:
-        pad = step["pad"]
-        font_sz = step["font_size"]
-        l_spacing = step["line_spacing"]
-        allow_hyphen = step["hyphen"]
-        step_name = step["name"]
+            if pad > 0:
+                k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1))
+                eroded = cv2.erode((interior_mask > 0).astype(np.uint8), k)
+            else:
+                eroded = (interior_mask > 0).astype(np.uint8)
 
-        # Erode mask by pad
-        if pad > 0:
-            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1))
-            eroded = cv2.erode((interior_mask > 0).astype(np.uint8), k)
-        else:
-            eroded = (interior_mask > 0).astype(np.uint8)
-
-        if not eroded.any():
-            continue
-
-        center, row_intervals = get_mask_profile(eroded)
-        if center is None:
-            continue
-        cx, cy = center
-
-        lh = get_line_height_fn(font_sz, l_spacing)
-        measure_word_fn = lambda w: measure_fn(w, font_sz)
-
-        # Estimate range of line counts n: from 1 up to (mask_height // lh)
-        ys = np.where(eroded > 0)[0]
-        mask_h = ys.max() - ys.min() if len(ys) > 0 else 0
-        max_n = max(1, int(mask_h // lh))
-
-        step_candidates = []
-        for n in range(1, max_n + 1):
-            total_h = n * lh
-            y_start = cy - total_h / 2.0
-
-            avail_widths = []
-            bounds_list = []
-            valid_geometry = True
-
-            for i in range(n):
-                y_top = y_start + i * lh
-                y_bottom = y_top + lh
-                xl, xr = compute_line_bounds(row_intervals, y_top, y_bottom)
-                w = xr - xl
-                if w <= 0:
-                    valid_geometry = False
-                    break
-                avail_widths.append(w)
-                bounds_list.append((xl, xr))
-
-            if not valid_geometry:
+            if not eroded.any():
                 continue
 
-            res = solve_dp_layout(
-                tokens=tokens,
-                line_avail_widths=avail_widths,
-                measure_fn=measure_word_fn,
-                allow_hyphenation=allow_hyphen,
-                is_russian=is_russian,
-            )
-            if res is None:
+            center, row_intervals = get_mask_profile(eroded)
+            if center is None:
                 continue
+            cx, cy = center
 
-            lines, infos, _ = res
-            cand = evaluate_candidate(
-                lines=lines,
-                lines_info=infos,
-                line_bounds=bounds_list,
-                eroded_mask=eroded,
-                cx=cx,
-                cy=cy,
-                font_size=font_sz,
-                line_spacing=l_spacing,
-                margin=pad,
-                step_name=step_name,
-            )
-            candidates.append(cand)
-            step_candidates.append(cand)
+            lh = get_line_height_fn(font_sz, l_spacing)
+            measure_word_fn = lambda w: measure_fn(w, font_sz)
 
-        # Check if we found a candidate in this step that fits without overflow
-        fitting = [c for c in step_candidates if c.fits]
-        if fitting:
-            fitting.sort(key=lambda c: c.total_score)
-            best_candidate = fitting[0]
-            break
+            ys_e = np.where(eroded > 0)[0]
+            m_h = ys_e.max() - ys_e.min() if len(ys_e) > 0 else 0
+            max_n = max(1, int(m_h // lh))
 
-    # If nothing fit, take the best candidate overall (minimal overflow)
+            step_candidates = []
+            for n in range(1, max_n + 1):
+                total_h = n * lh
+                y_start = cy - total_h / 2.0
+
+                avail_widths = []
+                bounds_list = []
+                valid_geometry = True
+
+                for i in range(n):
+                    y_top = y_start + i * lh
+                    y_bottom = y_top + lh
+                    xl, xr = compute_line_bounds(row_intervals, y_top, y_bottom)
+                    w = xr - xl
+                    if w <= 0:
+                        valid_geometry = False
+                        break
+                    avail_widths.append(w)
+                    bounds_list.append((xl, xr))
+
+                if not valid_geometry:
+                    continue
+
+                res = solve_dp_layout(
+                    tokens=tokens,
+                    line_avail_widths=avail_widths,
+                    measure_fn=measure_word_fn,
+                    allow_hyphenation=allow_hyphen,
+                    is_russian=is_russian,
+                )
+                if res is None:
+                    continue
+
+                lines, infos, _ = res
+                cand = evaluate_candidate(
+                    lines=lines,
+                    lines_info=infos,
+                    line_bounds=bounds_list,
+                    eroded_mask=eroded,
+                    cx=cx,
+                    cy=cy,
+                    font_size=font_sz,
+                    line_spacing=l_spacing,
+                    margin=pad,
+                    step_name=step_name,
+                    mask_w=mask_w,
+                    mask_h=mask_h,
+                    lh=lh,
+                )
+                candidates.append(cand)
+                step_candidates.append(cand)
+
+            fitting = [c for c in step_candidates if c.fits]
+            if fitting:
+                fitting.sort(key=lambda c: c.total_score)
+                best_cand = fitting[0]
+                break
+        return best_cand
+
+    # 1. Execute primary steps
+    best_candidate = _eval_steps(primary_steps)
+
+    # 2. Only if no candidate fits in primary steps, execute emergency steps
+    if best_candidate is None:
+        best_candidate = _eval_steps(emergency_steps)
+
+    # 3. Fallback to candidate with minimal overflow
     if candidates:
         candidates.sort(key=lambda c: (c.ink_outside_ratio, c.total_score))
         if best_candidate is None:
             best_candidate = candidates[0]
 
-    # Return top_k unique candidates
     top_candidates = candidates[:top_k]
     return best_candidate, top_candidates

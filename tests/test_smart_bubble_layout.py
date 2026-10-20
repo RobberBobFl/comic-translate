@@ -352,3 +352,64 @@ def test_gui_on_blk_rendered_smart_layout(app):
     assert item.pos().y() == 55.0
 
 
+def test_prepare_tokens_with_glue_punctuation():
+    # Test normalization of space before punctuation
+    tokens1 = prepare_tokens_with_glue("Ты думаешь, я бесхребетный ? тряпка...", is_russian=True)
+    assert "бесхребетный?" in tokens1
+    assert "бесхребетный ?" not in tokens1
+
+    tokens2 = prepare_tokens_with_glue("Нет . Я думаю", is_russian=True)
+    assert tokens2[0] == "Нет."
+    assert " ." not in tokens2[0]
+
+    # Test spaced dash / hyphen gluing
+    tokens3 = prepare_tokens_with_glue("сострадательный - идеалистичный", is_russian=True)
+    assert tokens3[0] == "сострадательный -"
+    assert tokens3[1] == "идеалистичный"
+
+    tokens4 = prepare_tokens_with_glue("одно слабое звено — и всё идёт прахом.", is_russian=True)
+    assert "звено —" in tokens4
+    # Ensure dash never starts a token alone
+    assert "—" not in tokens4
+
+
+def test_get_syllable_hyphenations_with_punctuation():
+    from modules.rendering.smart_bubble_layout import get_syllable_hyphenations
+    splits = get_syllable_hyphenations("прекрасно!")
+    assert len(splits) > 0
+    for p1, p2 in splits:
+        assert p1.endswith("-")
+        assert p2.endswith("!")
+        assert "!" not in p1
+
+
+def test_comfort_first_padding_clamping():
+    import numpy as np
+    from modules.rendering.smart_bubble_layout import smart_bubble_layout
+
+    # Test bubble of size 200x100 -> min_dim = 100 -> 11% is 11px
+    mask = np.zeros((100, 200), dtype=np.uint8)
+    mask[10:90, 10:190] = 1
+
+    def dummy_measure(text, font_size):
+        return len(text) * font_size * 0.55
+
+    def dummy_lh(font_size, line_spacing):
+        return font_size * line_spacing
+
+    best, _ = smart_bubble_layout(
+        text="Проверка комфортной раскладки текста в облачке диалога.",
+        interior_mask=mask,
+        measure_fn=dummy_measure,
+        get_line_height_fn=dummy_lh,
+        init_font_size=16.0,
+        min_font_size=10.0,
+        is_fixed_font=False,
+        is_russian=True,
+    )
+    assert best is not None
+    # Comfort pad for min_dim ~ 80 should be between 8 and 24
+    assert 8 <= best.margin <= 24
+
+
+

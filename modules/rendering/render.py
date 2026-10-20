@@ -667,6 +667,18 @@ def wrap_and_layout_block(
         pos_x = cx_full - item_width / 2.0
         pos_y = cy_full - total_h / 2.0
 
+        if image_rgb is not None:
+            img_h, img_w = image_rgb.shape[:2]
+            # Ensure text box stays strictly within image boundaries with margin
+            if pos_x + item_width > img_w - 4.0:
+                pos_x = max(4.0, float(img_w) - item_width - 4.0)
+            if pos_x < 4.0:
+                pos_x = 4.0
+            if pos_y + total_h > img_h - 4.0:
+                pos_y = max(4.0, float(img_h) - total_h - 4.0)
+            if pos_y < 4.0:
+                pos_y = 4.0
+
         return (
             rendered_text,
             chosen_font_size,
