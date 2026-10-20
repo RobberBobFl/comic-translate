@@ -249,3 +249,106 @@ def test_wrap_and_layout_block_shared_bubble_uses_legacy(app):
     # Shared bubble MUST fall back to legacy!
     assert is_smart is False
 
+
+def test_gui_on_blk_rendered_smart_layout(app):
+    from PySide6.QtWidgets import QWidget
+    from PySide6.QtGui import QTextOption, QPixmap
+    from app.ui.canvas.image_viewer import ImageViewer
+    from app.controllers.text import TextController
+    from app.ui.canvas.text_item import TextBlockItem
+    from modules.utils.textblock import TextBlock
+    from PySide6.QtCore import Qt
+
+    parent = QWidget()
+    viewer = ImageViewer(parent)
+    pix = QPixmap(200, 200)
+    viewer.setPhoto(pix)
+
+    class DummyBtn:
+        def property(self, prop): return "#000000"
+        def isChecked(self): return False
+
+    class DummyCombo:
+        def currentText(self): return "12"
+
+    class DummySlider:
+        def value(self): return 0
+
+    class DummySpin:
+        def value(self): return 10
+
+    from PySide6 import QtCore
+    class DummyMain(QtCore.QObject):
+        def __init__(self):
+            super().__init__()
+            self.webtoon_mode = False
+            self.curr_img_idx = 0
+            self.image_files = ["test.png"]
+            self.image_viewer = viewer
+            self.lang_mapping = {"Русский": "Russian"}
+            self.button_to_alignment = {0: Qt.AlignmentFlag.AlignCenter}
+            self.curvature_slider = DummySlider()
+            self.blk_list = []
+            self.outline_checkbox = DummyBtn()
+            self.letter_spacing_dropdown = DummyCombo()
+            self.word_spacing_dropdown = DummyCombo()
+            self.t_combo = DummyCombo()
+            self.t_combo.currentText = lambda: "Русский"
+            self.font_dropdown = DummyCombo()
+            self.font_dropdown.currentText = lambda: "Arial"
+            self.block_font_color_button = DummyBtn()
+            self.outline_font_color_button = DummyBtn()
+            self.outline_width_dropdown = DummyCombo()
+            self.outline_width_dropdown.currentText = lambda: "1.0"
+            self.bold_button = DummyBtn()
+            self.italic_button = DummyBtn()
+            self.underline_button = DummyBtn()
+            self.line_spacing_dropdown = DummyCombo()
+            self.line_spacing_dropdown.currentText = lambda: "1.15"
+            self.fixed_font_size_checkbox = DummyBtn()
+            self.alignment_tool_group = DummyBtn()
+            self.alignment_tool_group.get_dayu_checked = lambda: 0
+            self.font_size_dropdown = DummyCombo()
+            self.commands = []
+
+            # Mock settings_page
+            class DummyUI:
+                min_font_spinbox = DummySpin()
+                max_font_spinbox = DummySpin()
+                uppercase_checkbox = DummyBtn()
+                smart_bubble_layout_checkbox = DummyBtn()
+            class DummySettingsPage:
+                ui = DummyUI()
+            self.settings_page = DummySettingsPage()
+        def push_command(self, cmd):
+            self.commands.append(cmd)
+        def tr(self, s): return s
+
+    main = DummyMain()
+    text_ctrl = TextController(main)
+
+    blk = TextBlock(text_bbox=[50, 60, 150, 120], bubble_bbox=[40, 50, 160, 130], text_class="text_bubble")
+    blk.translation = "Тестовый текст"
+    blk._render_layout_info = {
+        "is_smart": True,
+        "position": (45.0, 55.0),
+        "width": 110.0,
+        "height": 70.0,
+        "v_margin": 0.0,
+        "font_size": 16.0,
+    }
+
+    # Call on_blk_rendered: must NOT raise NameError or any exception!
+    text_ctrl.on_blk_rendered("Тестовый\nтекст", 16, blk, "test.png")
+
+    # Verify that text item was added
+    items = [it for it in viewer.scene().items() if isinstance(it, TextBlockItem)]
+    assert len(items) == 1
+    item = items[0]
+    assert item.toPlainText() == "Тестовый\nтекст"
+    assert getattr(item, "_is_smart_layout", False) is True
+    assert item.document().defaultTextOption().wrapMode() == QTextOption.WrapMode.NoWrap
+    assert item.pos().x() == 45.0
+    assert item.pos().y() == 55.0
+
+

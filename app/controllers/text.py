@@ -6,7 +6,7 @@ import numpy as np
 from typing import TYPE_CHECKING
 
 from PySide6 import QtCore, QtWidgets
-from PySide6.QtGui import QColor, QTextCursor, QTextBlockFormat
+from PySide6.QtGui import QColor, QTextCursor, QTextBlockFormat, QTextOption
 
 from app.ui.commands.textformat import TextFormatCommand
 from app.ui.commands.box import AddTextItemCommand, ResizeBlocksCommand
@@ -233,13 +233,19 @@ class TextController:
         is_smart = bool(layout_info and layout_info.get("is_smart"))
 
         if is_smart:
-            bx, by = layout_info["position"]
-            bw = layout_info["width"]
-            bh = layout_info["height"]
-            properties.position = (bx, by)
-            properties.width = bw
-            properties.v_margin = 0.0
-        else:
+            try:
+                bx, by = layout_info["position"]
+                bw = layout_info["width"]
+                bh = layout_info["height"]
+                properties.position = (bx, by)
+                properties.width = bw
+                properties.v_margin = 0.0
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).warning("Failed to unpack smart layout info: %s, falling back to legacy", e)
+                is_smart = False
+
+        if not is_smart:
             bx, by, bw, bh = render_box_for_block(blk, getattr(self.main, 'blk_list', None))
             properties.position = (bx, by)
             if not vertical:
@@ -250,9 +256,21 @@ class TextController:
             text_item = self.main.image_viewer.add_text_item(properties)
             if is_smart:
                 text_item._is_smart_layout = True
-                text_item.document().defaultTextOption().setWrapMode(QTextOption.WrapMode.NoWrap)
+                try:
+                    opt = text_item.document().defaultTextOption()
+                    opt.setWrapMode(QTextOption.WrapMode.NoWrap)
+                    text_item.document().setDefaultTextOption(opt)
+                except Exception as e:
+                    import logging
+                    logging.getLogger(__name__).warning("Failed to set NoWrap on smart text item: %s", e)
             text_item.set_plain_text(text)
             text_item._render_box = (bx, by, bw, bh)
+        except Exception as e:
+            # Fallback guard: never leave block without text on canvas
+            import logging
+            logging.getLogger(__name__).warning("Failed to render text item: %s", e, exc_info=True)
+            self._suspend_text_command = False
+            return
         finally:
             self._suspend_text_command = False
 

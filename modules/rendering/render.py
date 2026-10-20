@@ -748,7 +748,6 @@ def dump_layout_fixture(
         json.dump(blocks_meta, f, indent=2, ensure_ascii=False)
 
     logger.info("[CT_DUMP_LAYOUT_FIXTURE] Saved fixture to: %s", fixture_dir)
-    print(f"\n[CT_DUMP_LAYOUT_FIXTURE] Saved fixture to: {fixture_dir}\n", flush=True)
     return fixture_dir
 
 
