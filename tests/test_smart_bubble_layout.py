@@ -1,0 +1,251 @@
+"""Unit tests for modules/rendering/smart_bubble_layout.py without Qt dependencies."""
+import cv2
+import numpy as np
+import pytest
+
+from modules.rendering.smart_bubble_layout import (
+    smart_bubble_layout,
+    get_syllable_hyphenations,
+    prepare_tokens_with_glue,
+    get_mask_profile,
+    compute_line_bounds,
+    BubbleMaskCache,
+)
+
+
+def _make_rect_mask(w: int, h: int, pad: int = 10) -> np.ndarray:
+    mask = np.zeros((h + 2 * pad, w + 2 * pad), dtype=np.uint8)
+    mask[pad:pad + h, pad:pad + w] = 255
+    return mask
+
+
+def _make_ellipse_mask(r_w: int, r_h: int, pad: int = 10) -> np.ndarray:
+    mask = np.zeros((2 * r_h + 2 * pad, 2 * r_w + 2 * pad), dtype=np.uint8)
+    center = (r_w + pad, r_h + pad)
+    cv2.ellipse(mask, center, (r_w, r_h), 0, 0, 360, 255, -1)
+    return mask
+
+
+def mock_measure(text: str, font_size: float) -> float:
+    # 1 char = font_size * 0.6 px wide
+    return len(text) * (font_size * 0.6)
+
+
+def mock_line_height(font_size: float, line_spacing: float) -> float:
+    return font_size * line_spacing * 1.2
+
+
+# -----------------------------------------------------------------------------
+# Test 1: Russian hyphenation rules
+# -----------------------------------------------------------------------------
+def test_russian_hyphenation_rules():
+    # Min 2 letters before and after
+    splits = get_syllable_hyphenations("переводчик")
+    assert len(splits) > 0
+    for pref, suff in splits:
+        core_pref = pref.rstrip("-")
+        assert len(core_pref) >= 2
+        assert len(suff) >= 2
+
+    # Forbidden suffixes starting with й, ь, ъ
+    for word in ["чайка", "объект", "подъезд", "метель"]:
+        splits = get_syllable_hyphenations(word)
+        for pref, suff in splits:
+            assert suff[0] not in {"й", "ь", "ъ", "Й", "Ь", "Ъ"}
+
+    # Existing hyphen in word: split ONLY on hyphen
+    splits = get_syllable_hyphenations("кто-то")
+    assert splits == [("кто-", "то")]
+
+    # Numbers, abbreviations, URLs: no hyphenation
+    assert get_syllable_hyphenations("12345") == []
+    assert get_syllable_hyphenations("СССР") == []
+    assert get_syllable_hyphenations("https://test.com") == []
+
+
+def test_prepare_tokens_with_glue():
+    text = "Он пошел в магазин и купил сыр — это вкусно!"
+    tokens = prepare_tokens_with_glue(text, is_russian=True)
+    # "в" must be glued to "магазин"
+    assert "в магазин" in tokens
+    # "и" must be glued to "купил"
+    assert "и купил" in tokens
+    # "—" must be glued to "сыр"
+    assert any("сыр —" in t for t in tokens)
+
+
+# -----------------------------------------------------------------------------
+# Test 2: Mask profile - Rectangle gives uniform width
+# -----------------------------------------------------------------------------
+def test_rect_mask_profile_uniformity():
+    mask = _make_rect_mask(w=200, h=100)
+    (cx, cy), row_intervals = get_mask_profile(mask)
+    assert cx is not None
+
+    # Check available widths at top, middle, bottom
+    w_top = compute_line_bounds(row_intervals, 20, 40)[1] - compute_line_bounds(row_intervals, 20, 40)[0]
+    w_mid = compute_line_bounds(row_intervals, 45, 65)[1] - compute_line_bounds(row_intervals, 45, 65)[0]
+    w_bot = compute_line_bounds(row_intervals, 70, 90)[1] - compute_line_bounds(row_intervals, 70, 90)[0]
+
+    assert abs(w_top - w_mid) < 1.0
+    assert abs(w_mid - w_bot) < 1.0
+
+
+# -----------------------------------------------------------------------------
+# Test 3: Mask profile - Ellipse gives bell/diamond curve (center widest)
+# -----------------------------------------------------------------------------
+def test_ellipse_mask_profile_bell_curve():
+    mask = _make_ellipse_mask(r_w=150, r_h=100)
+    (cx, cy), row_intervals = get_mask_profile(mask)
+
+    lh = 25
+    # 3 lines around center
+    y_mid = cy
+    w_top = compute_line_bounds(row_intervals, y_mid - 1.5 * lh, y_mid - 0.5 * lh)[1] - compute_line_bounds(row_intervals, y_mid - 1.5 * lh, y_mid - 0.5 * lh)[0]
+    w_center = compute_line_bounds(row_intervals, y_mid - 0.5 * lh, y_mid + 0.5 * lh)[1] - compute_line_bounds(row_intervals, y_mid - 0.5 * lh, y_mid + 0.5 * lh)[0]
+    w_bottom = compute_line_bounds(row_intervals, y_mid + 0.5 * lh, y_mid + 1.5 * lh)[1] - compute_line_bounds(row_intervals, y_mid + 0.5 * lh, y_mid + 1.5 * lh)[0]
+
+    # Center must be significantly wider than top and bottom
+    assert w_center > w_top + 10
+    assert w_center > w_bottom + 10
+
+
+# -----------------------------------------------------------------------------
+# Test 4: Layout on Rect vs Ellipse
+# -----------------------------------------------------------------------------
+def test_layout_on_ellipse_diamond_shape():
+    mask = _make_ellipse_mask(r_w=160, r_h=120)
+    text = "Это длинное предложение для проверки формы текста внутри эллиптического облачка диалога"
+    best, top_k = smart_bubble_layout(
+        text=text,
+        interior_mask=mask,
+        measure_fn=mock_measure,
+        get_line_height_fn=mock_line_height,
+        init_font_size=18.0,
+        min_font_size=10.0,
+        is_fixed_font=False,
+        is_russian=True,
+    )
+    assert best is not None
+    assert best.n_lines >= 3
+    # Check that center line available width is wider than top and bottom
+    lines_info = best.lines_info
+    mid_idx = len(lines_info) // 2
+    assert lines_info[mid_idx]["avail_width"] > lines_info[0]["avail_width"]
+    assert lines_info[mid_idx]["avail_width"] > lines_info[-1]["avail_width"]
+
+
+def test_fixed_font_size_preserved():
+    mask = _make_rect_mask(w=120, h=80)
+    text = "Фиксированный размер шрифта"
+    best, _ = smart_bubble_layout(
+        text=text,
+        interior_mask=mask,
+        measure_fn=mock_measure,
+        get_line_height_fn=mock_line_height,
+        init_font_size=20.0,
+        min_font_size=8.0,
+        is_fixed_font=True,
+        is_russian=True,
+    )
+    assert best is not None
+    # In fixed mode, font size must be exactly init_font_size!
+    assert best.font_size == 20.0
+
+
+# -----------------------------------------------------------------------------
+# Test 5: Bubble Mask Cache
+# -----------------------------------------------------------------------------
+def test_bubble_mask_cache():
+    cache = BubbleMaskCache(max_entries=3)
+    mask = _make_rect_mask(50, 50)
+    cache.put("p1.png", (10, 10, 60, 60), (15, 15, 45, 45), mask)
+
+    hit = cache.get("p1.png", (10, 10, 60, 60), (15, 15, 45, 45))
+    assert hit is not None
+    off_x, off_y, cropped = hit
+    assert cropped.shape == (50, 50)
+
+    # Invalidate
+    cache.invalidate("p1.png")
+    assert cache.get("p1.png", (10, 10, 60, 60), (15, 15, 45, 45)) is None
+
+
+# -----------------------------------------------------------------------------
+# Test 6: Fallback when pyphen is missing
+# -----------------------------------------------------------------------------
+def test_pyphen_missing_fallback(monkeypatch):
+    import modules.rendering.smart_bubble_layout as sbl
+    monkeypatch.setattr(sbl, "_PYPHEN_RU", None)
+    # When pyphen is None, get_syllable_hyphenations should safely return []
+    splits = sbl.get_syllable_hyphenations("переводчик")
+    assert splits == []
+
+
+# -----------------------------------------------------------------------------
+# Test 7: wrap_and_layout_block integration & fallbacks
+# -----------------------------------------------------------------------------
+def test_wrap_and_layout_block_legacy_when_disabled(app):
+    from modules.rendering.render import wrap_and_layout_block
+    from modules.utils.textblock import TextBlock
+    from PySide6.QtCore import Qt
+
+    blk = TextBlock(text_bbox=[10, 10, 100, 50], bubble_bbox=[5, 5, 110, 60], text_class="text_bubble")
+    blk.translation = "Простой текст для проверки обратной совместимости"
+
+    res = wrap_and_layout_block(
+        blk=blk,
+        blk_list=[blk],
+        image_rgb=None,
+        image_path="dummy.png",
+        font_family="Arial",
+        line_spacing=1.0,
+        outline_width=0.0,
+        bold=False,
+        italic=False,
+        underline=False,
+        alignment=Qt.AlignmentFlag.AlignCenter,
+        direction=Qt.LayoutDirection.LeftToRight,
+        max_font_size=20,
+        min_font_size=10,
+        target_lang_code="ru",
+        smart_bubble_layout_enabled=False,  # Disabled!
+    )
+    rendered_text, font_size, rend_w, rend_h, r_box, v_margin, is_smart = res
+    assert is_smart is False
+    assert rendered_text != ""
+
+
+def test_wrap_and_layout_block_shared_bubble_uses_legacy(app):
+    from modules.rendering.render import wrap_and_layout_block
+    from modules.utils.textblock import TextBlock
+    from PySide6.QtCore import Qt
+
+    b_shared = [5, 5, 110, 60]
+    blk1 = TextBlock(text_bbox=[10, 10, 50, 50], bubble_bbox=b_shared, text_class="text_bubble")
+    blk1.translation = "Реплика 1"
+    blk2 = TextBlock(text_bbox=[60, 10, 100, 50], bubble_bbox=b_shared, text_class="text_bubble")
+    blk2.translation = "Реплика 2"
+
+    res = wrap_and_layout_block(
+        blk=blk1,
+        blk_list=[blk1, blk2],
+        image_rgb=None,
+        image_path="dummy.png",
+        font_family="Arial",
+        line_spacing=1.0,
+        outline_width=0.0,
+        bold=False,
+        italic=False,
+        underline=False,
+        alignment=Qt.AlignmentFlag.AlignCenter,
+        direction=Qt.LayoutDirection.LeftToRight,
+        max_font_size=20,
+        min_font_size=10,
+        target_lang_code="ru",
+        smart_bubble_layout_enabled=True,
+    )
+    rendered_text, font_size, rend_w, rend_h, r_box, v_margin, is_smart = res
+    # Shared bubble MUST fall back to legacy!
+    assert is_smart is False
+
