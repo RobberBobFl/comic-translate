@@ -504,6 +504,35 @@ class BatchProcessor:
             direction = render_settings.direction
                 
             text_items_state = []
+
+            # Hidden fixture dump if enabled
+            if getattr(render_settings, 'smart_bubble_layout', False) and os.environ.get("CT_DUMP_LAYOUT_FIXTURE") == "1":
+                try:
+                    from modules.rendering.render import dump_layout_fixture
+                    dump_img = inpaint_input_img if (inpaint_input_img is not None and inpaint_input_img.size > 0) else image
+                    if dump_img is not None:
+                        dump_layout_fixture(
+                            image_rgb=dump_img,
+                            image_path=image_path,
+                            blk_list=blk_list,
+                            font_family=font,
+                            line_spacing=line_spacing,
+                            outline_width=outline_width,
+                            bold=bold,
+                            italic=italic,
+                            underline=underline,
+                            alignment=alignment,
+                            direction=direction,
+                            init_font_size=max_font_size,
+                            min_font_size=min_font_size,
+                            letter_spacing=render_settings.letter_spacing,
+                            word_spacing=render_settings.word_spacing,
+                            is_fixed_font=(min_font_size == max_font_size and max_font_size > 0),
+                            target_lang_code=trg_lng_cd,
+                        )
+                except Exception as e:
+                    logger.warning("Failed to dump layout fixture: %s", e, exc_info=True)
+
             for blk in blk_list:
                 # Anchor the translation to the (shrunk) speech bubble when one
                 # was detected, so text centers inside the bubble rather than the

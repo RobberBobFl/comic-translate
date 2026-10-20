@@ -24,6 +24,7 @@ demo_*.py
 benchmarks/
 
 scripts
+scratch/
 
 # Translation memory (local user training data; lives under the app user-data dir)
 translation_memory*.db

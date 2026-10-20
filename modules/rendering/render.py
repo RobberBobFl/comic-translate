@@ -681,6 +681,77 @@ def wrap_and_layout_block(
         return _run_legacy()
 
 
+def dump_layout_fixture(
+    image_rgb: np.ndarray,
+    image_path: str,
+    blk_list: List[TextBlock],
+    font_family: str,
+    line_spacing: float,
+    outline_width: float,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    alignment: Qt.AlignmentFlag,
+    direction: Qt.LayoutDirection,
+    init_font_size: int,
+    min_font_size: int,
+    letter_spacing: float = 0.0,
+    word_spacing: float = 0.0,
+    is_fixed_font: bool = False,
+    target_lang_code: str = "ru",
+) -> str:
+    """Save layout debug fixture (page.png, blocks.json) to scratch/fixtures/<page_name>/."""
+    import json
+    import cv2
+    bname = os.path.splitext(os.path.basename(image_path))[0] if image_path else "page_fixture"
+    if not bname.strip():
+        bname = "page_fixture"
+    project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    fixture_dir = os.path.join(project_root, "scratch", "fixtures", bname)
+    os.makedirs(fixture_dir, exist_ok=True)
+
+    # 1. Save page.png
+    png_path = os.path.join(fixture_dir, "page.png")
+    cv2.imwrite(png_path, cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR))
+
+    # 2. Save blocks.json
+    blocks_meta = []
+    for idx, blk in enumerate(blk_list):
+        blocks_meta.append({
+            "index": idx,
+            "xyxy": [int(v) for v in blk.xyxy] if blk.xyxy is not None else None,
+            "bubble_xyxy": [int(v) for v in blk.bubble_xyxy] if getattr(blk, "bubble_xyxy", None) is not None else None,
+            "text_class": getattr(blk, "text_class", "text_free"),
+            "translation": getattr(blk, "translation", ""),
+            "source_text": getattr(blk, "text", ""),
+            "font_family": font_family,
+            "font_size": getattr(blk, "font_size", init_font_size),
+            "line_spacing": float(getattr(blk, "line_spacing", line_spacing) or line_spacing),
+            "outline": outline_width > 0,
+            "outline_width": float(getattr(blk, "outline_width", outline_width) or outline_width),
+            "outline_color": getattr(blk, "outline_color", "#FFFFFF"),
+            "letter_spacing": float(letter_spacing),
+            "word_spacing": float(word_spacing),
+            "is_fixed_font": is_fixed_font,
+            "min_font_size": int(min_font_size),
+            "max_font_size": int(init_font_size),
+            "target_lang_code": target_lang_code,
+            "alignment": int(alignment.value) if hasattr(alignment, "value") else str(alignment),
+            "bold": bool(bold),
+            "italic": bool(italic),
+            "underline": bool(underline),
+            "angle": getattr(blk, "angle", 0),
+        })
+
+    json_path = os.path.join(fixture_dir, "blocks.json")
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(blocks_meta, f, indent=2, ensure_ascii=False)
+
+    logger.info("[CT_DUMP_LAYOUT_FIXTURE] Saved fixture to: %s", fixture_dir)
+    print(f"\n[CT_DUMP_LAYOUT_FIXTURE] Saved fixture to: {fixture_dir}\n", flush=True)
+    return fixture_dir
+
+
 def manual_wrap(
     main_page, 
     blk_list: List[TextBlock], 
@@ -711,6 +782,31 @@ def manual_wrap(
             image_rgb = imk.read_image(image_path)
         except Exception:
             image_rgb = None
+
+    # Hidden fixture dump if enabled
+    if smart_bubble_layout and os.environ.get("CT_DUMP_LAYOUT_FIXTURE") == "1" and image_rgb is not None:
+        try:
+            dump_layout_fixture(
+                image_rgb=image_rgb,
+                image_path=image_path,
+                blk_list=blk_list,
+                font_family=font_family,
+                line_spacing=line_spacing,
+                outline_width=outline_width,
+                bold=bold,
+                italic=italic,
+                underline=underline,
+                alignment=alignment,
+                direction=direction,
+                init_font_size=init_font_size,
+                min_font_size=min_font_size,
+                letter_spacing=letter_spacing,
+                word_spacing=word_spacing,
+                is_fixed_font=is_fixed_font,
+                target_lang_code=trg_lng_cd,
+            )
+        except Exception as e:
+            logger.warning("Failed to dump layout fixture: %s", e, exc_info=True)
 
     for blk in blk_list:
         translation = blk.translation
