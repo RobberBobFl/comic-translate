@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Callable, Tuple, Dict, Optional
+from typing import Callable, Tuple, Dict, Optional, Any
 
 import cv2
 import numpy as np
@@ -291,74 +291,85 @@ def get_syllable_hyphenations(word: str) -> list[tuple[str, str]]:
     return splits
 
 
-def prepare_tokens_with_glue(text: str, is_russian: bool = True) -> list[str]:
-    """Tokenize text into words, respecting Russian glue rules.
-    
+def prepare_tokens_with_glue(
+    text: str,
+    is_russian: bool = True,
+    return_forced_breaks: bool = False,
+) -> Any:
+    """Tokenize text into words, respecting Russian glue rules and explicit line breaks.
+
     Glue rules:
+    - Preserves explicit newlines (e.g. from manual breaks) as forced line boundaries.
     - Normalizes leading spaces before ? ! . , ; : …
     - Punctuation tokens (!, ?, ..., :, ;, ,, .) glued directly to previous word (NO leading space).
     - Em-dash (—), en-dash (–), and spaced hyphen (-) glued to previous word (dash stays on previous line).
     - Prepositions & short conjunctions in Russian (в, на, и, к, с, ...) cannot end a line (glued to next word).
     """
-    # 1. Normalize spaces before punctuation and collapse multiple spaces
-    clean = re.sub(r"\s+([?!.,;:…])", r"\1", text)
-    clean = re.sub(r"[ \t]+", " ", clean).strip()
-    if not clean:
-        return []
-
-    raw_tokens = clean.split(" ")
-    if not is_russian:
-        # Even for non-Russian, ensure isolated punctuation is attached without space
-        glued_non_ru: list[str] = []
-        for tok in raw_tokens:
-            if tok in {"!", "?", "...", "…", ":", ";", ",", "."}:
-                if glued_non_ru:
-                    glued_non_ru[-1] = glued_non_ru[-1] + tok
-                else:
-                    glued_non_ru.append(tok)
-            elif tok in {"—", "–", "-"}:
-                if glued_non_ru:
-                    glued_non_ru[-1] = glued_non_ru[-1] + " " + tok
-                else:
-                    glued_non_ru.append(tok)
-            else:
-                glued_non_ru.append(tok)
-        return glued_non_ru
+    normalized = re.sub(r"\s+([?!.,;:…])", r"\1", text)
+    paragraphs = normalized.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
     glued_tokens: list[str] = []
-    i = 0
-    while i < len(raw_tokens):
-        token = raw_tokens[i]
+    forced_breaks: set[int] = set()
 
-        # Isolated punctuation -> glue directly to previous token WITHOUT space
-        if token in {"!", "?", "...", "…", ":", ";", ",", "."}:
-            if glued_tokens:
-                glued_tokens[-1] = glued_tokens[-1] + token
-            else:
-                glued_tokens.append(token)
-            i += 1
+    for p_idx, para in enumerate(paragraphs):
+        clean = re.sub(r"[ \t]+", " ", para).strip()
+        if not clean:
             continue
+        raw_tokens = clean.split(" ")
+        para_tokens: list[str] = []
 
-        # Dash or em-dash floating alone -> glue to previous token WITH space
-        if token in {"—", "–", "-"}:
-            if glued_tokens:
-                glued_tokens[-1] = glued_tokens[-1] + " " + token
-            else:
-                glued_tokens.append(token)
-            i += 1
-            continue
+        if not is_russian:
+            for tok in raw_tokens:
+                if tok in {"!", "?", "...", "…", ":", ";", ",", "."}:
+                    if para_tokens:
+                        para_tokens[-1] = para_tokens[-1] + tok
+                    else:
+                        para_tokens.append(tok)
+                elif tok in {"—", "–", "-"}:
+                    if para_tokens:
+                        para_tokens[-1] = para_tokens[-1] + " " + tok
+                    else:
+                        para_tokens.append(tok)
+                else:
+                    para_tokens.append(tok)
+        else:
+            i = 0
+            while i < len(raw_tokens):
+                token = raw_tokens[i]
 
-        # Check if this token is a preposition/conjunction to glue to next
-        lower_token = re.sub(r"[^\wа-яёА-ЯЁ]", "", token.lower())
-        if lower_token in RU_GLUE_NEXT and i + 1 < len(raw_tokens):
-            next_token = raw_tokens[i + 1]
-            glued_tokens.append(token + " " + next_token)
-            i += 2
-            continue
+                if token in {"!", "?", "...", "…", ":", ";", ",", "."}:
+                    if para_tokens:
+                        para_tokens[-1] = para_tokens[-1] + token
+                    else:
+                        para_tokens.append(token)
+                    i += 1
+                    continue
 
-        glued_tokens.append(token)
-        i += 1
+                if token in {"—", "–", "-"}:
+                    if para_tokens:
+                        para_tokens[-1] = para_tokens[-1] + " " + token
+                    else:
+                        para_tokens.append(token)
+                    i += 1
+                    continue
 
+                lower_token = re.sub(r"[^\wа-яёА-ЯЁ]", "", token.lower())
+                if lower_token in RU_GLUE_NEXT and i + 1 < len(raw_tokens):
+                    next_token = raw_tokens[i + 1]
+                    para_tokens.append(token + " " + next_token)
+                    i += 2
+                    continue
+
+                para_tokens.append(token)
+                i += 1
+
+        if para_tokens:
+            glued_tokens.extend(para_tokens)
+            if p_idx < len(paragraphs) - 1:
+                forced_breaks.add(len(glued_tokens) - 1)
+
+    if return_forced_breaks:
+        return glued_tokens, forced_breaks
     return glued_tokens
 
 
@@ -371,6 +382,7 @@ def solve_dp_layout(
     measure_fn: Callable[[str], float],
     allow_hyphenation: bool = False,
     is_russian: bool = False,
+    forced_breaks: Optional[set[int]] = None,
 ) -> Optional[Tuple[list[str], list[dict], float]]:
     """Solve line layout using Dynamic Programming.
     
@@ -461,6 +473,10 @@ def solve_dp_layout(
                             lines_so_far + [line_str],
                             infos_so_far + [info]
                         )
+
+                    # If the last token added was a forced break, stop this line immediately
+                    if forced_breaks and (curr_t - 1 in forced_breaks):
+                        break
 
                 # Can we try hyphenating the next word at the end of this line?
                 if not is_last_line and curr_t < len(tokens) and allow_hyphenation and is_russian:
@@ -649,7 +665,7 @@ def smart_bubble_layout(
         return None, []
 
     candidates: list[LayoutCandidate] = []
-    tokens = prepare_tokens_with_glue(text, is_russian=is_russian)
+    tokens, forced_breaks = prepare_tokens_with_glue(text, is_russian=is_russian, return_forced_breaks=True)
     if not tokens:
         return None, []
 
@@ -730,7 +746,6 @@ def smart_bubble_layout(
             })
 
     def _eval_steps(step_list):
-        nonlocal candidates
         best_cand = None
         for step in step_list:
             pad = step["pad"]
@@ -760,8 +775,9 @@ def smart_bubble_layout(
             m_h = ys_e.max() - ys_e.min() if len(ys_e) > 0 else 0
             max_n = max(1, int(m_h // lh))
 
+            min_n = max(1, len(forced_breaks) + 1)
             step_candidates = []
-            for n in range(1, max_n + 1):
+            for n in range(min_n, max_n + 1):
                 total_h = n * lh
                 y_start = cy - total_h / 2.0
 
@@ -789,6 +805,7 @@ def smart_bubble_layout(
                     measure_fn=measure_word_fn,
                     allow_hyphenation=allow_hyphen,
                     is_russian=is_russian,
+                    forced_breaks=forced_breaks,
                 )
                 if res is None:
                     continue

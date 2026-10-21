@@ -93,37 +93,44 @@ def _split_at_fitting_hyphen(
     return best_split
 
 def _wrap_text_greedily(text: str, measure_side, max_side: float) -> str:
-    """Greedy wrapping that only splits inside words at existing hyphens."""
+    """Greedy wrapping that only splits inside words at existing hyphens,
+    preserving explicit newlines (e.g. from forced manual breaks)."""
 
-    words = text.split()
-    lines: List[str] = []
+    paragraphs = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    all_lines: List[str] = []
 
-    while words:
-        line = ""
+    for paragraph in paragraphs:
+        words = paragraph.split()
+        if not words:
+            all_lines.append("")
+            continue
+
         while words:
-            next_word = words[0]
-            candidate = next_word if not line else f"{line} {next_word}"
-            if measure_side(candidate) <= max_side:
-                line = candidate
-                words.pop(0)
-                continue
+            line = ""
+            while words:
+                next_word = words[0]
+                candidate = next_word if not line else f"{line} {next_word}"
+                if measure_side(candidate) <= max_side:
+                    line = candidate
+                    words.pop(0)
+                    continue
 
-            hyphen_split = _split_at_fitting_hyphen(line, next_word, measure_side, max_side)
-            if hyphen_split is not None:
-                prefix, suffix = hyphen_split
-                line = prefix if not line else f"{line} {prefix}"
-                words[0] = suffix
+                hyphen_split = _split_at_fitting_hyphen(line, next_word, measure_side, max_side)
+                if hyphen_split is not None:
+                    prefix, suffix = hyphen_split
+                    line = prefix if not line else f"{line} {prefix}"
+                    words[0] = suffix
+                    break
+
+                if line:
+                    break
+
+                line = words.pop(0)
                 break
 
-            if line:
-                break
+            all_lines.append(line)
 
-            line = words.pop(0)
-            break
-
-        lines.append(line)
-
-    return "\n".join(lines)
+    return "\n".join(all_lines)
 
 def _wrap_no_space_text_greedily(text: str, measure_side, max_side: float) -> str:
     """Greedy wrapping for languages that do not rely on spaces between words."""
@@ -550,10 +557,16 @@ def wrap_and_layout_block(
     vertical = is_vertical_block(blk, target_lang_code)
     no_space = is_no_space_lang(target_lang_code)
     translation = blk.translation or ""
+    manual_breaks = getattr(blk, "manual_breaks", []) or []
+    if manual_breaks:
+        from .manual_breaks import apply_manual_breaks_to_clean_text
+        prepared_text = apply_manual_breaks_to_clean_text(translation, manual_breaks)
+    else:
+        prepared_text = translation
 
     def _run_legacy():
         rendered_text, font_size, rend_w, rend_h = pyside_word_wrap(
-            translation,
+            prepared_text,
             font_family,
             bw,
             bh,
@@ -637,7 +650,7 @@ def wrap_and_layout_block(
         )
 
         best_cand, _ = smart_bubble_layout(
-            text=translation,
+            text=prepared_text,
             interior_mask=cropped_mask,
             measure_fn=measure_fn,
             get_line_height_fn=get_lh_fn,

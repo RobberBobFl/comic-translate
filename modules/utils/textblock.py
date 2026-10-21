@@ -82,6 +82,10 @@ class TextBlock(object):
         self.font_color = font_color
         self.direction = direction
 
+        # Manual hyphenation breaks: list of dicts:
+        # [{"word": "переводчик", "clean_offset": 12, "break_offset": 4}]
+        self.manual_breaks = copy.deepcopy(kwargs.get('manual_breaks', []))
+
         # True for blocks the user created or edited manually (e.g. by drawing
         # a box or resizing). Detection must preserve these instead of
         # overwriting them, so a manual merge of cross-page bubbles is not
@@ -140,6 +144,7 @@ class TextBlock(object):
         new_block.font_color = self.font_color
         new_block.direction = self.direction
         new_block.manual = self.manual
+        new_block.manual_breaks = copy.deepcopy(getattr(self, 'manual_breaks', []))
         
         return new_block
 
