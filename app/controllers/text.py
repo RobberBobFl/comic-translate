@@ -6,7 +6,7 @@ import numpy as np
 from typing import TYPE_CHECKING
 
 from PySide6 import QtCore, QtWidgets
-from PySide6.QtGui import QColor, QTextCursor, QTextBlockFormat, QTextOption
+from PySide6.QtGui import QColor, QTextCursor, QTextOption
 
 from app.ui.commands.textformat import TextFormatCommand
 from app.ui.commands.box import AddTextItemCommand, ResizeBlocksCommand
@@ -133,6 +133,10 @@ class TextController:
                 text_item.change_undo.disconnect(self.main.rect_item_ctrl.text_overlay_change_undo)
             except (TypeError, RuntimeError):
                 pass
+            try:
+                text_item.manual_break_requested.disconnect()
+            except (TypeError, RuntimeError):
+                pass
 
         if not hasattr(text_item, "_ct_text_changed_slot"):
             text_item._ct_text_changed_slot = (
@@ -147,6 +151,9 @@ class TextController:
         # the block's source/translated text or its bubble region. Routing to
         # text_overlay_change_undo keeps that data intact (see rect_item.py).
         text_item.change_undo.connect(self.main.rect_item_ctrl.text_overlay_change_undo)
+        text_item.manual_break_requested.connect(
+            lambda ti=text_item: self.open_manual_break_dialog(source_widget="canvas")
+        )
         self._last_item_text[text_item] = text_item.toPlainText()
         self._last_item_html[text_item] = text_item.document().toHtml()
         text_item._ct_signals_connected = True
@@ -421,6 +428,10 @@ class TextController:
             if self.main.curr_tblock:
                 old_translation = self.main.curr_tblock.translation
                 self.main.curr_tblock.translation = new_text
+                from modules.rendering.manual_breaks import validate_and_reconcile_manual_breaks
+                self.main.curr_tblock.manual_breaks = validate_and_reconcile_manual_breaks(
+                    new_text, getattr(self.main.curr_tblock, "manual_breaks", [])
+                )
 
             if self.main.curr_tblock_item and self.main.curr_tblock_item in self.main.image_viewer._scene.items():
                 old_item_text = self.main.curr_tblock_item.toPlainText()
@@ -1673,3 +1684,162 @@ class TextController:
             word_spacing = word_spacing,
             smart_bubble_layout = smart_bubble_layout,
         )
+
+    def rerender_block(self, blk: TextBlock):
+        """Re-render a single block using current settings and its manual_breaks."""
+        if not self.main.image_files or self.main.curr_img_idx < 0:
+            return
+        image_path = self.main.image_files[self.main.curr_img_idx]
+        image_rgb = self.main.image_viewer.get_image_array(include_patches=True)
+        if image_rgb is None:
+            return
+
+        settings = self.render_settings()
+        outline_w = float(settings.outline_width) if settings.outline else 0.0
+        line_spacing = float(settings.line_spacing)
+        alignment = self.main.button_to_alignment.get(settings.alignment_id, QtCore.Qt.AlignmentFlag.AlignCenter)
+        is_fixed = self.main.fixed_font_size_checkbox.isChecked()
+        target_lang = self.main.t_combo.currentText()
+        target_lang_code = self.main.lang_mapping.get(target_lang, "ru")
+
+        from modules.rendering.render import wrap_and_layout_block
+        from app.ui.canvas.text.text_item_properties import set_center_v_margin
+
+        rendered_text, chosen_font, rend_w, rend_h, r_box, v_margin, is_smart = wrap_and_layout_block(
+            blk=blk,
+            blk_list=self.main.blk_list or [],
+            image_rgb=image_rgb,
+            image_path=image_path,
+            font_family=settings.font_family,
+            line_spacing=line_spacing,
+            outline_width=outline_w,
+            bold=settings.bold,
+            italic=settings.italic,
+            underline=settings.underline,
+            alignment=alignment,
+            direction=settings.direction,
+            max_font_size=settings.max_font_size,
+            min_font_size=settings.min_font_size,
+            target_lang_code=target_lang_code,
+            smart_bubble_layout_enabled=settings.smart_bubble_layout,
+            is_fixed_font=is_fixed,
+            letter_spacing=settings.letter_spacing,
+            word_spacing=settings.word_spacing,
+        )
+
+        blk._render_layout_info = {
+            "is_smart": is_smart,
+            "position": (r_box[0], r_box[1]),
+            "width": rend_w,
+            "height": rend_h,
+            "v_margin": v_margin,
+            "font_size": chosen_font,
+        }
+
+        text_item = self.main.search_ctrl._find_text_item_for_block(blk)
+        if text_item is not None:
+            self._suspend_text_command = True
+            try:
+                text_item._is_smart_layout = is_smart
+                text_item.set_plain_text(rendered_text)
+                text_item.set_font_size(chosen_font)
+                text_item.setPos(QtCore.QPointF(r_box[0], r_box[1]))
+                text_item.setTextWidth(rend_w)
+                if is_smart:
+                    try:
+                        opt = text_item.document().defaultTextOption()
+                        opt.setWrapMode(QTextOption.WrapMode.NoWrap)
+                        text_item.document().setDefaultTextOption(opt)
+                    except Exception:
+                        pass
+                if v_margin > 0:
+                    set_center_v_margin(text_item.document(), v_margin)
+                text_item.update()
+            finally:
+                self._suspend_text_command = False
+
+    def open_manual_break_dialog(self, source_widget: str = "canvas"):
+        """Open the lightweight popup to pick a manual hyphenation point for a word."""
+        blk = self.main.curr_tblock
+        text_item = self.main.curr_tblock_item
+        if blk is None:
+            return
+
+        clean_text = blk.translation or ""
+        if not clean_text.strip():
+            return
+
+        from modules.rendering.manual_breaks import (
+            get_word_hyphenation_options,
+            build_rendered_to_clean_map,
+            find_clean_word_and_offset,
+            validate_and_reconcile_manual_breaks,
+        )
+        from app.ui.manual_break_popup import ManualBreakPopup
+        from app.ui.commands.manual_break import ManualBreakCommand
+
+        # Reconcile existing manual breaks first
+        blk.manual_breaks = validate_and_reconcile_manual_breaks(clean_text, getattr(blk, "manual_breaks", []))
+
+        target_word = ""
+        clean_offset = -1
+
+        if source_widget == "editor":
+            cursor = self.main.t_text_edit.textCursor()
+            pos = cursor.selectionStart()
+            target_word, clean_offset = find_clean_word_and_offset(clean_text, pos)
+        else:
+            # Canvas
+            if text_item is None:
+                return
+            rendered_text = text_item.toPlainText()
+            rend_map = build_rendered_to_clean_map(clean_text, rendered_text)
+            cursor = text_item.textCursor()
+            pos = cursor.selectionStart()
+            clean_idx = rend_map.get(pos, 0)
+            target_word, clean_offset = find_clean_word_and_offset(clean_text, clean_idx)
+
+        if not target_word or clean_offset < 0:
+            return
+
+        target_lang = self.main.t_combo.currentText()
+        target_lang_code = self.main.lang_mapping.get(target_lang, "ru")
+        options = get_word_hyphenation_options(target_word, target_lang_code)
+
+        # Check if there is an existing break for this word / offset
+        current_offset = None
+        for b in blk.manual_breaks:
+            if b.get("clean_offset") == clean_offset or b.get("word") == target_word:
+                current_offset = b.get("break_offset")
+                break
+
+        popup = ManualBreakPopup(
+            word=target_word,
+            options=options,
+            current_break_offset=current_offset,
+            parent=self.main if isinstance(self.main, QtWidgets.QWidget) else None,
+        )
+
+        def _on_break_chosen(break_offset):
+            old_breaks = copy.deepcopy(getattr(blk, "manual_breaks", []))
+            # Remove any existing break for this word / clean_offset
+            new_breaks = [
+                b for b in old_breaks
+                if b.get("clean_offset") != clean_offset and b.get("word") != target_word
+            ]
+            if break_offset is not None:
+                new_breaks.append({
+                    "word": target_word,
+                    "clean_offset": clean_offset,
+                    "break_offset": break_offset,
+                })
+            cmd = ManualBreakCommand(self.main, blk, old_breaks, new_breaks)
+            self.main.push_command(cmd)
+
+        popup.break_selected.connect(_on_break_chosen)
+
+        # Position popup near mouse/cursor
+        from PySide6.QtGui import QCursor
+        global_pos = QCursor.pos()
+        popup.move(global_pos.x() + 10, global_pos.y() + 10)
+        popup.exec()

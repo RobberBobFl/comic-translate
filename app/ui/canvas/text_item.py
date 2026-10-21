@@ -103,6 +103,7 @@ class TextBlockItem(QGraphicsTextItem):
     item_deselected = Signal()
     text_highlighted = Signal(dict)
     change_undo = Signal(TextBlockState, TextBlockState)
+    manual_break_requested = Signal(object)
     
     def __init__(self, 
              text = "", 
@@ -1216,6 +1217,12 @@ class TextBlockItem(QGraphicsTextItem):
                 event.accept()
                 return
         
+        # Manual word break shortcut
+        if event.key() == Qt.Key.Key_H and (event.modifiers() & Qt.KeyboardModifier.AltModifier):
+            self.manual_break_requested.emit(self)
+            event.accept()
+            return
+
         # Default handling for all other cases
         super().keyPressEvent(event)
 
@@ -1293,9 +1300,94 @@ class TextBlockItem(QGraphicsTextItem):
             self._on_selection_changed()
 
     def contextMenuEvent(self, event):
-        super().contextMenuEvent(event)
+        if not self.selected:
+            self.setSelected(True)
+            self.selected = True
+            self.item_selected.emit(self)
+
+        if not self.textCursor().hasSelection():
+            hit_pos = self.document().documentLayout().hitTest(event.pos(), Qt.HitTestAccuracy.FuzzyHit)
+            if hit_pos >= 0:
+                cursor = self.textCursor()
+                cursor.setPosition(hit_pos)
+                self.setTextCursor(cursor)
+
+        from PySide6 import QtWidgets
+        menu = QtWidgets.QMenu()
+        action_break = menu.addAction("Варианты переноса…")
+        action_break.setShortcut("Alt+H")
+        action_break.triggered.connect(lambda: self.manual_break_requested.emit(self))
+        menu.addSeparator()
+
+        doc = self.document()
+        cursor = self.textCursor()
+        has_sel = cursor.hasSelection()
+
         if self.editing_mode:
-            self.enter_editing_mode()
+            act_undo = menu.addAction("Отменить")
+            act_undo.setEnabled(doc.isUndoAvailable())
+            act_undo.triggered.connect(doc.undo)
+
+            act_redo = menu.addAction("Повторить")
+            act_redo.setEnabled(doc.isRedoAvailable())
+            act_redo.triggered.connect(doc.redo)
+
+            menu.addSeparator()
+
+            from PySide6.QtGui import QGuiApplication
+            clipboard = QGuiApplication.clipboard()
+
+            act_cut = menu.addAction("Вырезать")
+            act_cut.setEnabled(has_sel)
+
+            def _cut():
+                if cursor.hasSelection():
+                    clipboard.setText(cursor.selectedText())
+                    cursor.removeSelectedText()
+                    self.setTextCursor(cursor)
+
+            act_cut.triggered.connect(_cut)
+
+            act_copy = menu.addAction("Копировать")
+            act_copy.setEnabled(has_sel)
+
+            def _copy():
+                if cursor.hasSelection():
+                    clipboard.setText(cursor.selectedText())
+
+            act_copy.triggered.connect(_copy)
+
+            act_paste = menu.addAction("Вставить")
+            act_paste.setEnabled(bool(clipboard.text()))
+
+            def _paste():
+                t = clipboard.text()
+                if t:
+                    cursor.insertText(t)
+                    self.setTextCursor(cursor)
+
+            act_paste.triggered.connect(_paste)
+
+            menu.addSeparator()
+            act_sel_all = menu.addAction("Выделить всё")
+
+            def _sel_all():
+                c = self.textCursor()
+                c.select(QTextCursor.SelectionType.Document)
+                self.setTextCursor(c)
+
+            act_sel_all.triggered.connect(_sel_all)
+        else:
+            act_copy = menu.addAction("Копировать")
+
+            def _copy_all():
+                from PySide6.QtGui import QGuiApplication
+                QGuiApplication.clipboard().setText(self.toPlainText())
+
+            act_copy.triggered.connect(_copy_all)
+
+        menu.exec(event.screenPos())
+        event.accept()
     
     def handleDeselection(self):
         if self.selected:

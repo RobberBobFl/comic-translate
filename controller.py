@@ -5,7 +5,7 @@ import shutil
 import tempfile
 from typing import Callable, Tuple
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtWidgets, QtGui
 from PySide6.QtCore import QCoreApplication, QThreadPool
 from PySide6.QtGui import QUndoGroup, QUndoStack, QIcon
 
@@ -232,6 +232,16 @@ class ComicTranslate(ComicTranslateUI):
         # Connect text edit widgets
         self.s_text_edit.textChanged.connect(self.text_ctrl.update_text_block)
         self.t_text_edit.textChanged.connect(self.text_ctrl.update_text_block_from_edit)
+        self.t_text_edit.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.t_text_edit.customContextMenuRequested.connect(self._show_t_text_edit_context_menu)
+        self.t_text_edit_break_shortcut = QtGui.QShortcut(QtGui.QKeySequence("Alt+H"), self.t_text_edit)
+        self.t_text_edit_break_shortcut.setContext(QtCore.Qt.ShortcutContext.WidgetShortcut)
+        self.t_text_edit_break_shortcut.activated.connect(
+            lambda: self.text_ctrl.open_manual_break_dialog(source_widget="editor")
+        )
+        self.canvas_break_shortcut = QtGui.QShortcut(QtGui.QKeySequence("Alt+H"), self)
+        self.canvas_break_shortcut.setContext(QtCore.Qt.ShortcutContext.WindowShortcut)
+        self.canvas_break_shortcut.activated.connect(self._handle_alt_h)
 
         self.rephrase_button.clicked.connect(self.text_ctrl.rephrase_block)
 
@@ -357,6 +367,25 @@ class ComicTranslate(ComicTranslateUI):
     def _on_home_clear_recent(self):
         """Persist clearing of the entire recent list."""
         self.project_ctrl.clear_recent_projects()
+
+    def _show_t_text_edit_context_menu(self, pos: QtCore.QPoint):
+        cursor = self.t_text_edit.cursorForPosition(pos)
+        if not self.t_text_edit.textCursor().hasSelection():
+            self.t_text_edit.setTextCursor(cursor)
+        menu = self.t_text_edit.createStandardContextMenu()
+        if menu is None:
+            menu = QtWidgets.QMenu(self.t_text_edit)
+        menu.addSeparator()
+        action = menu.addAction("Варианты переноса…")
+        action.setShortcut(QtGui.QKeySequence("Alt+H"))
+        action.triggered.connect(lambda: self.text_ctrl.open_manual_break_dialog(source_widget="editor"))
+        menu.exec(self.t_text_edit.mapToGlobal(pos))
+
+    def _handle_alt_h(self):
+        if self.t_text_edit.hasFocus():
+            self.text_ctrl.open_manual_break_dialog(source_widget="editor")
+        elif getattr(self, "curr_tblock", None) is not None:
+            self.text_ctrl.open_manual_break_dialog(source_widget="canvas")
 
     def connect_rect_item_signals(self, rect_item, force_reconnect: bool = False): return self.rect_item_ctrl.connect_rect_item_signals(rect_item, force_reconnect=force_reconnect)
     def apply_inpaint_patches(self, patches): return self.image_ctrl.apply_inpaint_patches(patches)
