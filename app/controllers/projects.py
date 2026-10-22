@@ -2106,6 +2106,40 @@ class ProjectController:
         )
         logger.info("Exported text TXT to %s (%d pages, %d blocks)", path, page_num - 1, total_blocks)
 
+    def copy_current_page_text(self):
+        """Copy current page text blocks and translations to clipboard in TXT export format."""
+        if self.main.curr_img_idx < 0 or self.main.curr_img_idx >= len(self.main.image_files):
+            MMessage.warning(
+                self.main.tr("No current page"), parent=self.main
+            )
+            return
+
+        self.main.image_ctrl.save_current_image_state()
+
+        current_file = self.main.image_files[self.main.curr_img_idx]
+        state = self.main.image_states.get(current_file, {})
+        blk_list = state.get('blk_list', [])
+
+        page_num = self.main.curr_img_idx + 1
+        lines = [f"{page_num} страница"]
+        for i, blk in enumerate(blk_list, 1):
+            text = blk.text or ""
+            trans = blk.translation or ""
+            lines.append(f'{i}. {text} - "{trans}"')
+
+        clipboard_text = '\n'.join(lines)
+        clipboard = QtWidgets.QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(clipboard_text)
+
+        MMessage.info(
+            self.main.tr("Copied {n} blocks (page {p}) to clipboard").format(
+                n=len(blk_list), p=page_num
+            ),
+            parent=self.main,
+        )
+        logger.info("Copied page %d text to clipboard (%d blocks)", page_num, len(blk_list))
+
     def _sync_text_items_for_page(self, file_path: str, affected_blk_ids: set[str]) -> None:
         """Re-wrap text_items_state entries for blocks whose translation changed.
 

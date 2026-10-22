@@ -228,6 +228,7 @@ class ComicTranslate(ComicTranslateUI):
         self.change_all_blocks_size_inc.clicked.connect(lambda: self.text_ctrl.change_all_blocks_size(int(self.change_all_blocks_size_diff.text())))
         self.delete_button.clicked.connect(self.delete_selected_box)
         self.expand_bubble_button.clicked.connect(self.bubble_expand_ctrl.expand_selected)
+        self.copy_page_text_button.clicked.connect(self.project_ctrl.copy_current_page_text)
 
         # Connect text edit widgets
         self.s_text_edit.textChanged.connect(self.text_ctrl.update_text_block)

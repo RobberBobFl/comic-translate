@@ -144,6 +144,10 @@
         <source>Single file</source>
         <translation>Один файл</translation>
     </message>
+    <message>
+        <source>Copied {n} blocks (page {p}) to clipboard</source>
+        <translation>Скопировано {n} блоков (страница {p}) в буфер обмена</translation>
+    </message>
 </context>
 <context>
     <name>ComicTranslateUI</name>
@@ -1779,6 +1783,10 @@ back on the Image (for further editing)</source>
     <message>
         <source>Retouch Brush Size</source>
         <translation>Размер кисти ретуши</translation>
+    </message>
+    <message>
+        <source>Copy page text and translations to clipboard</source>
+        <translation>Скопировать текст и перевод страницы в буфер обмена</translation>
     </message>
 </context>
 <context>

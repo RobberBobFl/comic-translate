@@ -528,7 +528,11 @@ class WorkspaceMixin:
         self.manual_text_button.clicked.connect(self.toggle_manual_text_tool)
         self.tool_buttons["manual_text"] = self.manual_text_button
 
+        self.copy_page_text_button = self.create_tool_button(svg="copy.svg", checkable=False)
+        self.copy_page_text_button.setToolTip(self.tr("Copy page text and translations to clipboard"))
+
         text_tools_lay.addWidget(self.manual_text_button)
+        text_tools_lay.addWidget(self.copy_page_text_button)
         text_tools_lay.addStretch()
         tools_layout.addLayout(text_tools_lay)
 
