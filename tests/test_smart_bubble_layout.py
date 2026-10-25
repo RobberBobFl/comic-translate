@@ -1,7 +1,7 @@
 """Unit tests for modules/rendering/smart_bubble_layout.py without Qt dependencies."""
 import cv2
 import numpy as np
-import pytest
+from PySide6 import QtCore
 
 from modules.rendering.smart_bubble_layout import (
     smart_bubble_layout,
@@ -410,6 +410,82 @@ def test_comfort_first_padding_clamping():
     assert best is not None
     # Comfort pad for min_dim ~ 80 should be between 8 and 24
     assert 8 <= best.margin <= 24
+
+
+def test_target_center_in_mask():
+    from modules.rendering.smart_bubble_layout import get_mask_profile
+    mask = np.zeros((100, 200), dtype=np.uint8)
+    mask[20:80, 40:160] = 1
+
+    # Desired center slightly offset from mask centroid but with great clearance
+    target = (105.0, 52.0)
+    center, _ = get_mask_profile(mask, target_center=target)
+    assert center is not None
+    assert abs(center[0] - target[0]) < 1e-3
+    assert abs(center[1] - target[1]) < 1e-3
+
+
+def test_target_center_outside_mask_fallback():
+    from modules.rendering.smart_bubble_layout import get_mask_profile
+    mask = np.zeros((100, 200), dtype=np.uint8)
+    mask[20:80, 40:160] = 1
+
+    # Target completely outside the bubble mask (e.g. at (10, 10))
+    target = (10.0, 10.0)
+    center, _ = get_mask_profile(mask, target_center=target)
+    assert center is not None
+    # Must fallback safely inside the valid mask region
+    cx, cy = center
+    assert 40 <= cx <= 160
+    assert 20 <= cy <= 80
+
+
+def test_wrap_and_layout_block_anchored_to_bubble_xyxy(app):
+    from modules.utils.textblock import TextBlock
+    from modules.rendering.render import wrap_and_layout_block
+
+    # Create oval mask
+    img_rgb = np.zeros((300, 300, 3), dtype=np.uint8)
+    # Bubble bbox: [50, 40, 250, 240] -> center = (150.0, 140.0)
+    b_xyxy = [50, 40, 250, 240]
+    t_xyxy = [80, 80, 220, 200]
+
+    blk = TextBlock(
+        text_bbox=t_xyxy,
+        bubble_bbox=b_xyxy,
+        text_class="text_bubble",
+        translation="Текст внутри пузыря речи",
+        font_size=16,
+    )
+
+    res = wrap_and_layout_block(
+        blk=blk,
+        blk_list=[blk],
+        image_rgb=img_rgb,
+        image_path="",
+        font_family="Arial",
+        line_spacing=1.1,
+        outline_width=0.0,
+        bold=False,
+        italic=False,
+        underline=False,
+        alignment=QtCore.Qt.AlignmentFlag.AlignCenter,
+        direction=QtCore.Qt.LayoutDirection.LeftToRight,
+        max_font_size=20,
+        min_font_size=8,
+        target_lang_code="ru",
+        smart_bubble_layout_enabled=True,
+    )
+    # res[4] is (pos_x, pos_y, item_width, total_h)
+    box = res[4]
+    rendered_cx = box[0] + box[2] / 2.0
+    rendered_cy = box[1] + box[3] / 2.0
+    expected_cx = (b_xyxy[0] + b_xyxy[2]) / 2.0
+    expected_cy = (b_xyxy[1] + b_xyxy[3]) / 2.0
+
+    assert abs(rendered_cx - expected_cx) < 0.5
+    assert abs(rendered_cy - expected_cy) < 0.5
+
 
 
 

@@ -128,9 +128,16 @@ GLOBAL_MASK_CACHE = BubbleMaskCache()
 # -----------------------------------------------------------------------------
 # 2. Mask Profile & Geometry Analysis
 # -----------------------------------------------------------------------------
-def get_mask_profile(mask: np.ndarray) -> Tuple[Optional[Tuple[float, float]], Dict[int, Tuple[int, int]]]:
+def get_mask_profile(
+    mask: np.ndarray,
+    target_center: Optional[Tuple[float, float]] = None,
+) -> Tuple[Optional[Tuple[float, float]], Dict[int, Tuple[int, int]]]:
     """Calculate the central point and the horizontal interval for each row.
-    
+
+    If target_center=(tc_x, tc_y) is provided (e.g. from the bubble detector's bbox),
+    and has adequate clearance inside the mask, it is used as the anchor center (cx, cy).
+    Otherwise, falls back to the mask's maximal inscribed disk / centroid blend.
+
     Returns:
         ((cx, cy), row_intervals)
         where row_intervals is {y: (x_min, x_max)} for rows that intersect
@@ -138,6 +145,8 @@ def get_mask_profile(mask: np.ndarray) -> Tuple[Optional[Tuple[float, float]], D
     """
     if mask is None or not mask.any():
         return None, {}
+
+    H, W = mask.shape
 
     # Find center via distance transform (center of maximal inscribed disk)
     dt = cv2.distanceTransform((mask > 0).astype(np.uint8), cv2.DIST_L2, 5)
@@ -150,19 +159,35 @@ def get_mask_profile(mask: np.ndarray) -> Tuple[Optional[Tuple[float, float]], D
     if M["m00"] > 0:
         cx_mom = float(M["m10"] / M["m00"])
         cy_mom = float(M["m01"] / M["m00"])
-        mom_y = int(np.clip(round(cy_mom), 0, mask.shape[0] - 1))
-        mom_x = int(np.clip(round(cx_mom), 0, mask.shape[1] - 1))
+        mom_y = int(np.clip(round(cy_mom), 0, H - 1))
+        mom_x = int(np.clip(round(cx_mom), 0, W - 1))
         # If centroid is well inside the interior (clearance >= 70% of max radius),
         # use a centroid-dominant blend to avoid tail/oval skew while remaining deep inside:
         if max_radius > 0 and dt[mom_y, mom_x] >= 0.70 * max_radius:
-            cx = 0.80 * cx_mom + 0.20 * cx_dt
-            cy = 0.80 * cy_mom + 0.20 * cy_dt
+            cx_fallback = 0.80 * cx_mom + 0.20 * cx_dt
+            cy_fallback = 0.80 * cy_mom + 0.20 * cy_dt
         else:
-            cx, cy = cx_dt, cy_dt
+            cx_fallback, cy_fallback = cx_dt, cy_dt
     else:
-        cx, cy = cx_dt, cy_dt
+        cx_fallback, cy_fallback = cx_dt, cy_dt
 
-    H, W = mask.shape
+    cx, cy = cx_fallback, cy_fallback
+
+    # If target_center is provided, validate its clearance inside the mask
+    if target_center is not None:
+        tc_x, tc_y = float(target_center[0]), float(target_center[1])
+        tc_iy = int(np.clip(round(tc_y), 0, H - 1))
+        tc_ix = int(np.clip(round(tc_x), 0, W - 1))
+        if 0 <= tc_y < H and 0 <= tc_x < W:
+            clearance = float(dt[tc_iy, tc_ix])
+            # If target_center has good clearance (>= 35% of max inscribed radius),
+            # use it directly as the stable visual anchor!
+            if max_radius > 0 and clearance >= 0.35 * max_radius:
+                cx, cy = tc_x, tc_y
+            elif clearance > 0 and max_radius > 0:
+                alpha = clearance / (0.35 * max_radius)
+                cx = alpha * tc_x + (1.0 - alpha) * cx_fallback
+                cy = alpha * tc_y + (1.0 - alpha) * cy_fallback
     row_intervals: Dict[int, Tuple[int, int]] = {}
 
     for y in range(H):
@@ -647,6 +672,7 @@ def smart_bubble_layout(
     is_russian: bool = True,
     init_line_spacing: float = 1.2,
     top_k: int = 5,
+    target_center: Optional[Tuple[float, float]] = None,
 ) -> Tuple[Optional[LayoutCandidate], list[LayoutCandidate]]:
     """Main entry point for smart bubble layout (pure logic).
     
@@ -763,7 +789,7 @@ def smart_bubble_layout(
             if not eroded.any():
                 continue
 
-            center, row_intervals = get_mask_profile(eroded)
+            center, row_intervals = get_mask_profile(eroded, target_center=target_center)
             if center is None:
                 continue
             cx, cy = center

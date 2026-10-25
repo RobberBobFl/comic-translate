@@ -649,6 +649,11 @@ def wrap_and_layout_block(
             word_spacing=word_spacing,
         )
 
+        target_center = None
+        if getattr(blk, "bubble_xyxy", None) is not None:
+            bx1, by1, bx2, by2 = [float(v) for v in blk.bubble_xyxy[:4]]
+            target_center = ((bx1 + bx2) / 2.0 - ox, (by1 + by2) / 2.0 - oy)
+
         best_cand, _ = smart_bubble_layout(
             text=prepared_text,
             interior_mask=cropped_mask,
@@ -659,6 +664,7 @@ def wrap_and_layout_block(
             is_fixed_font=is_fixed_font,
             is_russian=is_russian,
             init_line_spacing=line_spacing,
+            target_center=target_center,
         )
 
         if best_cand is None:
