@@ -174,8 +174,15 @@ def main():
                 split_reason = res_rec.get("split_reason", "unknown")
 
                 if outer_mask is not None and outer_mask.any():
-                    exp5_mask = br.expand_mask(outer_mask, 5, fragments=res_rec.get("fragments"))
-                    exp10_mask = br.expand_mask(outer_mask, 10, fragments=res_rec.get("fragments"))
+                    barrier = None
+                    if cut_mask is not None and (cut_mask > 0).any():
+                        barrier = cv2.dilate((cut_mask > 0).astype(np.uint8), np.ones((3, 3), np.uint8))
+                    elif neighbor_boxes:
+                        barrier = np.zeros((H, W), dtype=np.uint8)
+                        for (nx1, ny1, nx2, ny2) in neighbor_boxes:
+                            barrier[max(0, ny1):min(H, ny2), max(0, nx1):min(W, nx2)] = 1
+                    exp5_mask = br.expand_mask(outer_mask, 5, fragments=res_rec.get("fragments"), barrier_mask=barrier)
+                    exp10_mask = br.expand_mask(outer_mask, 10, fragments=res_rec.get("fragments"), barrier_mask=barrier)
 
                 # Check leak: pixels of keep_mask that intersect neighbor text boxes
                 if keep_mask is not None and keep_mask.any():

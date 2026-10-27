@@ -197,9 +197,19 @@ class BubbleExpandController:
         rgb = self._last_rgb
         base = mask if mask is not None else res["outer"]
         is_edited = mask is not None
+        barrier = None
+        if res.get("cut") is not None and (res["cut"] > 0).any():
+            barrier = cv2.dilate((res["cut"] > 0).astype(np.uint8), np.ones((3, 3), np.uint8))
+        elif res.get("other_texts"):
+            h, w = base.shape[:2]
+            barrier = np.zeros((h, w), dtype=np.uint8)
+            for (nx1, ny1, nx2, ny2) in res["other_texts"]:
+                barrier[max(0, int(ny1)):min(h, int(ny2)), max(0, int(nx1)):min(w, int(nx2))] = 1
+
         expanded = br.expand_mask(
             base, px, borders=res.get("borders"),
-            fragments=None if is_edited else res.get("fragments")
+            fragments=None if is_edited else res.get("fragments"),
+            barrier_mask=barrier,
         )
         if not expanded.any():
             self._clear_preview()
