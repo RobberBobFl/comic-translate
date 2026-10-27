@@ -426,18 +426,28 @@ def test_target_center_in_mask():
 
 
 def test_target_center_outside_mask_fallback():
-    from modules.rendering.smart_bubble_layout import get_mask_profile
+    from modules.rendering.smart_bubble_layout import get_mask_profile, smart_bubble_layout
     mask = np.zeros((100, 200), dtype=np.uint8)
     mask[20:80, 40:160] = 1
 
-    # Target completely outside the bubble mask (e.g. at (10, 10))
+    # Target outside the bubble mask (e.g. at (10, 10))
+    # Constraint: center strictly anchors to target_center without clearance/blend
     target = (10.0, 10.0)
     center, _ = get_mask_profile(mask, target_center=target)
     assert center is not None
-    # Must fallback safely inside the valid mask region
     cx, cy = center
-    assert 40 <= cx <= 160
-    assert 20 <= cy <= 80
+    assert (cx, cy) == (10.0, 10.0)
+
+    # When running layout, axis = 10.0 is outside [40, 160], so configuration is invalid
+    best_cand, _ = smart_bubble_layout(
+        text="Проверка длинного текста",
+        interior_mask=mask,
+        measure_fn=lambda t, s: len(t) * 10.0,
+        get_line_height_fn=lambda s, sp: 20.0,
+        target_center=target,
+    )
+    # Target outside mask cannot fit
+    assert best_cand is None or not best_cand.fits
 
 
 def test_wrap_and_layout_block_anchored_to_bubble_xyxy(app):
@@ -485,6 +495,29 @@ def test_wrap_and_layout_block_anchored_to_bubble_xyxy(app):
 
     assert abs(rendered_cx - expected_cx) < 0.5
     assert abs(rendered_cy - expected_cy) < 0.5
+
+
+def test_shared_center_axis_symmetric_bounds():
+    from modules.rendering.smart_bubble_layout import smart_bubble_layout
+    # Asymmetric mask: left is at x=30, right is at x=190, H=100
+    # Axis cx = 100 -> min(100 - 30, 190 - 100) = min(70, 90) = 70 -> w = 140
+    mask = np.zeros((100, 220), dtype=np.uint8)
+    mask[15:85, 30:190] = 1
+
+    best_cand, _ = smart_bubble_layout(
+        text="Слово слово слово",
+        interior_mask=mask,
+        measure_fn=lambda t, s: len(t) * 8.0,
+        get_line_height_fn=lambda s, sp: 20.0,
+        target_center=(100.0, 50.0),
+        init_font_size=16.0,
+    )
+    assert best_cand is not None
+    assert best_cand.fits
+    assert best_cand.center_x == 100.0
+    for info in best_cand.lines_info:
+        assert info["width"] <= info["avail_width"]
+
 
 
 

@@ -25,6 +25,7 @@ except Exception:
 # -----------------------------------------------------------------------------
 # Tunable Constants
 # -----------------------------------------------------------------------------
+AIR_FONT_HEIGHT_RATIO = 0.65        # k * font_size for minimum padding air
 PAD_STEP_A = 3               # Step A: 3px padding
 PAD_STEP_D = 1               # Step D: 1px padding
 MIN_LINE_SPACING = 0.85      # Minimum proportional line spacing
@@ -173,21 +174,9 @@ def get_mask_profile(
 
     cx, cy = cx_fallback, cy_fallback
 
-    # If target_center is provided, validate its clearance inside the mask
+    # If target_center is provided, strictly anchor center to bubble_xyxy without clearance or blend
     if target_center is not None:
-        tc_x, tc_y = float(target_center[0]), float(target_center[1])
-        tc_iy = int(np.clip(round(tc_y), 0, H - 1))
-        tc_ix = int(np.clip(round(tc_x), 0, W - 1))
-        if 0 <= tc_y < H and 0 <= tc_x < W:
-            clearance = float(dt[tc_iy, tc_ix])
-            # If target_center has good clearance (>= 35% of max inscribed radius),
-            # use it directly as the stable visual anchor!
-            if max_radius > 0 and clearance >= 0.35 * max_radius:
-                cx, cy = tc_x, tc_y
-            elif clearance > 0 and max_radius > 0:
-                alpha = clearance / (0.35 * max_radius)
-                cx = alpha * tc_x + (1.0 - alpha) * cx_fallback
-                cy = alpha * tc_y + (1.0 - alpha) * cy_fallback
+        cx, cy = float(target_center[0]), float(target_center[1])
     row_intervals: Dict[int, Tuple[int, int]] = {}
 
     for y in range(H):
@@ -700,8 +689,10 @@ def smart_bubble_layout(
     mask_h = float(ys.max() - ys.min() + 1)
     min_dim = min(mask_w, mask_h)
 
-    # Base padding: ~10-12% of min(mask_w, mask_h), clamped between 8 and 24 px
-    base_pad = int(round(np.clip(0.11 * min_dim, 8.0, 24.0)))
+    # Base padding: max(~11% of min_dim, k * font_size), clamped between 8 and 26 px
+    bubble_ratio_pad = 0.11 * min_dim
+    font_pad = AIR_FONT_HEIGHT_RATIO * init_font_size
+    base_pad = int(round(np.clip(max(bubble_ratio_pad, font_pad), 8.0, 26.0)))
 
     primary_steps = []
     # Step A: comfort padding, initial font, initial spacing, no hyphens
@@ -803,26 +794,57 @@ def smart_bubble_layout(
 
             min_n = max(1, len(forced_breaks) + 1)
             step_candidates = []
+            axis = cx
+
+            # Vertical search range (1.5): search small dy shifts to maximize bottleneck line width
+            max_v_shift = min(6.0, lh * 0.25)
+            shifts_to_try = [0.0]
+            if max_v_shift >= 1.0:
+                for s in range(1, int(round(max_v_shift)) + 1):
+                    shifts_to_try.extend([-float(s), float(s)])
+
             for n in range(min_n, max_n + 1):
                 total_h = n * lh
-                y_start = cy - total_h / 2.0
 
+                best_dy = 0.0
+                best_score = -float('inf')
                 avail_widths = []
                 bounds_list = []
-                valid_geometry = True
 
-                for i in range(n):
-                    y_top = y_start + i * lh
-                    y_bottom = y_top + lh
-                    xl, xr = compute_line_bounds(row_intervals, y_top, y_bottom)
-                    w = xr - xl
-                    if w <= 0:
-                        valid_geometry = False
-                        break
-                    avail_widths.append(w)
-                    bounds_list.append((xl, xr))
+                for dy in shifts_to_try:
+                    curr_y_start = (cy + dy) - total_h / 2.0
+                    curr_widths = []
+                    curr_bounds = []
+                    geom_ok = True
 
-                if not valid_geometry:
+                    for i in range(n):
+                        y_top = curr_y_start + i * lh
+                        y_bottom = y_top + lh
+                        xl, xr = compute_line_bounds(row_intervals, y_top, y_bottom)
+                        # 1.2: If axis exits [xl, xr], width is 0 and configuration is invalid
+                        if axis <= xl or axis >= xr:
+                            geom_ok = False
+                            break
+                        # 1.1: Shared center axis: 2 * min(axis - xl, xr - axis)
+                        w_sym = 2.0 * min(axis - xl, xr - axis)
+                        if w_sym <= 0.0:
+                            geom_ok = False
+                            break
+                        curr_widths.append(w_sym)
+                        # 1.4: Line bounds strictly centered on axis
+                        curr_bounds.append((axis - w_sym / 2.0, axis + w_sym / 2.0))
+
+                    if geom_ok:
+                        min_w = min(curr_widths)
+                        # Score: maximize bottleneck width with slight preference for dy=0
+                        score = min_w - abs(dy) * 0.15
+                        if score > best_score:
+                            best_score = score
+                            best_dy = dy
+                            avail_widths = curr_widths
+                            bounds_list = curr_bounds
+
+                if not avail_widths:
                     continue
 
                 res = solve_dp_layout(
@@ -842,8 +864,8 @@ def smart_bubble_layout(
                     lines_info=infos,
                     line_bounds=bounds_list,
                     eroded_mask=eroded,
-                    cx=cx,
-                    cy=cy,
+                    cx=axis,
+                    cy=cy + best_dy,
                     font_size=font_sz,
                     line_spacing=l_spacing,
                     margin=pad,
