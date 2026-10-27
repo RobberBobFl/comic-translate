@@ -767,7 +767,7 @@ MERGE_COVER = 0.3  # neighbour-text containment above this means one merged blob
 
 
 def split_merged(merged: np.ndarray, gray: np.ndarray, text_xyxy,
-                 others) -> tuple[np.ndarray, np.ndarray | None]:
+                 others, return_reason: bool = False) -> tuple:
     """Split a merged white mask so only the selected text's balloon is kept.
 
     Adjacent balloons joined by a neck (or touching through a thin/broken
@@ -819,7 +819,7 @@ def split_merged(merged: np.ndarray, gray: np.ndarray, text_xyxy,
         if put(o, i + 2):
             n_mark += 1
     if n_mark < 2:
-        return merged, None
+        return (merged, None, "n_mark < 2") if return_reason else (merged, None)
     boxes = cv2.dilate((markers != 0).astype(np.uint8), np.ones((5, 5), np.uint8))
     ink = (g < DARK_STROKE).astype(np.uint8)  # thin walls: basin must abut the edge
     markers[(ink > 0) & (boxes == 0)] = 99
@@ -832,10 +832,11 @@ def split_merged(merged: np.ndarray, gray: np.ndarray, text_xyxy,
     keep[y1:y2, x1:x2] = m1
     keep = keep & (merged > 0).astype(np.uint8)
     if not keep.any() or containment(keep.astype(np.uint8) * 255, sel) < 0.5:
-        return merged, None  # split lost the text: keep the merged blob
+        return (merged, None, "containment < 0.5") if return_reason else (merged, None)
     cut = np.zeros_like(merged)
     cut[y1:y2, x1:x2] = seam.astype(np.uint8) * 255
-    return keep.astype(np.uint8) * 255, cut
+    res_keep = keep.astype(np.uint8) * 255
+    return (res_keep, cut, "success") if return_reason else (res_keep, cut)
 
 
 def plausible_size(inner: np.ndarray, text_xyxy, bubble_xyxy) -> bool:
@@ -1071,10 +1072,13 @@ def recover_bubble(rgb: np.ndarray, text_xyxy, bubble_xyxy=None,
 
     split = False
     ignore_dt = None
+    cut = None
+    split_reason = "not_called"
     sel_box = tuple(int(v) for v in text_xyxy)
+    merged_pre = inner.copy() if inner is not None else None
     if others and any(containment(inner, o) > MERGE_COVER
                      for o in others if tuple(int(v) for v in o) != sel_box):
-        inner, cut = split_merged(inner, gray, text_xyxy, others)
+        inner, cut, split_reason = split_merged(inner, gray, text_xyxy, others, return_reason=True)
         if cut is not None:
             split = True
             ignore_dt = cv2.distanceTransform(
@@ -1122,6 +1126,10 @@ def recover_bubble(rgb: np.ndarray, text_xyxy, bubble_xyxy=None,
         "split": split,
         "borders": borders,
         "other_texts": others,
+        "merged": merged_pre,
+        "keep": inner,
+        "cut": cut,
+        "split_reason": split_reason,
     }
 
 
