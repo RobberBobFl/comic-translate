@@ -200,7 +200,7 @@ def test_repaint_transplant_frame_preservation_and_interior_wipe():
     assert np.all(rep[45:55, 45:55] == (255, 255, 255))
 
 
-def test_split_merged_inverted_dt():
+def test_split_merged_neck_separation():
     import cv2
     import numpy as np
 

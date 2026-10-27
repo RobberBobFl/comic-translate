@@ -808,38 +808,22 @@ def split_merged(merged: np.ndarray, gray: np.ndarray, text_xyxy,
     g = gray[y1:y2, x1:x2]
     m_crop = (merged[y1:y2, x1:x2] > 0).astype(np.uint8)
 
-    # 2.1: Inverted distance transform relief for watershed (valleys at lobe centers, ridge at neck)
-    dt_merged = cv2.distanceTransform(m_crop, cv2.DIST_L2, 5)
-    max_dt = float(dt_merged.max()) if dt_merged.any() else 1.0
-    if max_dt > 0:
-        topo_gray = np.clip((max_dt - dt_merged) / max_dt * 255.0, 0, 255).astype(np.uint8)
-    else:
-        topo_gray = np.zeros_like(m_crop, dtype=np.uint8)
-    topo_bgr = cv2.cvtColor(topo_gray, cv2.COLOR_GRAY2BGR)
+    text_boxes = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
+    for box in [sel] + near:
+        bx1, by1 = max(0, box[0] - x1), max(0, box[1] - y1)
+        bx2, by2 = min(x2 - x1, box[2] - x1), min(y2 - y1, box[3] - y1)
+        if bx2 > bx1 and by2 > by1:
+            text_boxes[by1:by2, bx1:bx2] = 1
+    text_boxes_dil = cv2.dilate(text_boxes, np.ones((5, 5), np.uint8))
 
     markers = np.zeros((y2 - y1, x2 - x1), np.int32)
-
-    # 2.2: Compact seed markers at deepest point inside each text box
     def put_seed(o, val):
         ox1, oy1 = max(0, o[0] - x1), max(0, o[1] - y1)
         ox2, oy2 = min(x2 - x1, o[2] - x1), min(y2 - y1, o[3] - y1)
         if ox2 <= ox1 or oy2 <= oy1:
             return False
-        box_dt = dt_merged[oy1:oy2, ox1:ox2]
-        if box_dt.any():
-            max_pos = np.unravel_index(np.argmax(box_dt), box_dt.shape)
-            sy = oy1 + int(max_pos[0])
-            sx = ox1 + int(max_pos[1])
-        else:
-            sx = int((ox1 + ox2) / 2)
-            sy = int((oy1 + oy2) / 2)
-        r = 3
-        sy1, sy2 = max(0, sy - r), min(y2 - y1, sy + r + 1)
-        sx1, sx2 = max(0, sx - r), min(x2 - x1, sx + r + 1)
-        if sx2 > sx1 and sy2 > sy1 and not (markers[sy1:sy2, sx1:sx2] != 0).any():
-            markers[sy1:sy2, sx1:sx2] = val
-            return True
-        return False
+        markers[oy1:oy2, ox1:ox2] = val
+        return True
 
     put_seed(sel, 1)
     n_mark = 1
@@ -849,14 +833,12 @@ def split_merged(merged: np.ndarray, gray: np.ndarray, text_xyxy,
     if n_mark < 2:
         return (merged, None, "n_mark < 2") if return_reason else (merged, None)
 
-    # 2.3: Ink walls and outer boundary walls outside seeds
-    boxes = cv2.dilate((markers != 0).astype(np.uint8), np.ones((5, 5), np.uint8))
+    # 2.3: Ink walls outside all text boxes
     ink = (g < DARK_STROKE).astype(np.uint8)
-    outer_wall = (m_crop == 0).astype(np.uint8)
-    markers[(ink > 0) & (boxes == 0)] = 99
-    markers[(outer_wall > 0) & (boxes == 0)] = 99
+    markers[(ink > 0) & (text_boxes_dil == 0)] = 99
 
-    cv2.watershed(topo_bgr, markers)
+    g_bgr = cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
+    cv2.watershed(g_bgr, markers)
     m1 = (markers == 1).astype(np.uint8)
     moth = (((markers >= 2) & (markers != 99)).astype(np.uint8))
     k5 = np.ones((5, 5), np.uint8)
@@ -865,54 +847,57 @@ def split_merged(merged: np.ndarray, gray: np.ndarray, text_xyxy,
     keep[y1:y2, x1:x2] = m1
     keep = keep & (merged > 0).astype(np.uint8)
 
-    # 2.4: Fallback on convexity defects if watershed failed
-    if not keep.any() or containment(keep.astype(np.uint8) * 255, sel) < 0.5:
-        cnts, _ = cv2.findContours(m_crop, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if cnts:
-            cnt = cnts[0]
-            hull = cv2.convexHull(cnt, returnPoints=False)
-            if len(cnt) > 3 and hull is not None and len(hull) > 3:
-                defects = cv2.convexityDefects(cnt, hull)
-                if defects is not None:
-                    min_dim = min(x2 - x1, y2 - y1)
-                    cand_pts = []
-                    for d in defects:
-                        s_idx, e_idx, f_idx, fix_depth = d[0]
-                        depth = fix_depth / 256.0
-                        if depth >= 0.08 * min_dim:
-                            cand_pts.append((tuple(cnt[f_idx][0]), depth))
+    c_sel = containment(keep.astype(np.uint8) * 255, sel)
+    leaks = any(containment(keep.astype(np.uint8) * 255, o) > 0.05 for o in near)
 
-                    if len(cand_pts) >= 2 and near:
-                        sel_c = ((sel[0] + sel[2]) / 2.0 - x1, (sel[1] + sel[3]) / 2.0 - y1)
-                        near_c = ((near[0][0] + near[0][2]) / 2.0 - x1, (near[0][1] + near[0][3]) / 2.0 - y1)
-                        for i1 in range(len(cand_pts)):
-                            for i2 in range(i1 + 1, len(cand_pts)):
-                                p1 = cand_pts[i1][0]
-                                p2 = cand_pts[i2][0]
-                                if _segments_intersect(p1, p2, sel_c, near_c):
-                                    cut_mask_crop = np.zeros_like(m_crop)
-                                    cv2.line(cut_mask_crop, p1, p2, 255, 3)
-                                    split_crop = m_crop.copy()
-                                    split_crop[cut_mask_crop > 0] = 0
-                                    n_c, l_c, s_c, c_c = cv2.connectedComponentsWithStats(split_crop)
-                                    iy = int(np.clip(round(sel_c[1]), 0, y2 - y1 - 1))
-                                    ix = int(np.clip(round(sel_c[0]), 0, x2 - x1 - 1))
-                                    label_sel = l_c[iy, ix]
-                                    if label_sel > 0:
-                                        keep_defect = (l_c == label_sel).astype(np.uint8) * 255
-                                        if containment(keep_defect, (sel[0] - x1, sel[1] - y1, sel[2] - x1, sel[3] - y1)) >= 0.5:
-                                            keep_full = np.zeros_like(merged)
-                                            keep_full[y1:y2, x1:x2] = (keep_defect > 0).astype(np.uint8)
-                                            cut_full = np.zeros_like(merged)
-                                            cut_full[y1:y2, x1:x2] = cut_mask_crop
-                                            return (keep_full.astype(np.uint8) * 255, cut_full, "success_defect") if return_reason else (keep_full.astype(np.uint8) * 255, cut_full)
+    if c_sel >= 0.5 and not leaks:
+        cut = np.zeros_like(merged)
+        cut[y1:y2, x1:x2] = seam.astype(np.uint8) * 255
+        res_keep = keep.astype(np.uint8) * 255
+        return (res_keep, cut, "success") if return_reason else (res_keep, cut)
 
-        return (merged, None, "containment < 0.5") if return_reason else (merged, None)
+    # 2.4: Fallback on convexity defects if watershed failed or leaked into neighbour
+    cnts, _ = cv2.findContours(m_crop, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if cnts:
+        cnt = cnts[0]
+        hull = cv2.convexHull(cnt, returnPoints=False)
+        if len(cnt) > 3 and hull is not None and len(hull) > 3:
+            defects = cv2.convexityDefects(cnt, hull)
+            if defects is not None:
+                min_dim = min(x2 - x1, y2 - y1)
+                cand_pts = []
+                for d in defects:
+                    s_idx, e_idx, f_idx, fix_depth = d[0]
+                    depth = fix_depth / 256.0
+                    if depth >= 0.08 * min_dim:
+                        cand_pts.append((tuple(cnt[f_idx][0]), depth))
 
-    cut = np.zeros_like(merged)
-    cut[y1:y2, x1:x2] = seam.astype(np.uint8) * 255
-    res_keep = keep.astype(np.uint8) * 255
-    return (res_keep, cut, "success") if return_reason else (res_keep, cut)
+                if len(cand_pts) >= 2 and near:
+                    sel_c = ((sel[0] + sel[2]) / 2.0 - x1, (sel[1] + sel[3]) / 2.0 - y1)
+                    near_c = ((near[0][0] + near[0][2]) / 2.0 - x1, (near[0][1] + near[0][3]) / 2.0 - y1)
+                    for i1 in range(len(cand_pts)):
+                        for i2 in range(i1 + 1, len(cand_pts)):
+                            p1 = cand_pts[i1][0]
+                            p2 = cand_pts[i2][0]
+                            if _segments_intersect(p1, p2, sel_c, near_c):
+                                cut_mask_crop = np.zeros_like(m_crop)
+                                cv2.line(cut_mask_crop, p1, p2, 255, 3)
+                                split_crop = m_crop.copy()
+                                split_crop[cut_mask_crop > 0] = 0
+                                n_c, l_c, s_c, c_c = cv2.connectedComponentsWithStats(split_crop)
+                                iy = int(np.clip(round(sel_c[1]), 0, y2 - y1 - 1))
+                                ix = int(np.clip(round(sel_c[0]), 0, x2 - x1 - 1))
+                                label_sel = l_c[iy, ix]
+                                if label_sel > 0:
+                                    keep_defect = (l_c == label_sel).astype(np.uint8) * 255
+                                    if containment(keep_defect, (sel[0] - x1, sel[1] - y1, sel[2] - x1, sel[3] - y1)) >= 0.5:
+                                        keep_full = np.zeros_like(merged)
+                                        keep_full[y1:y2, x1:x2] = (keep_defect > 0).astype(np.uint8)
+                                        cut_full = np.zeros_like(merged)
+                                        cut_full[y1:y2, x1:x2] = cut_mask_crop
+                                        return (keep_full.astype(np.uint8) * 255, cut_full, "success_defect") if return_reason else (keep_full.astype(np.uint8) * 255, cut_full)
+
+    return (merged, None, "containment < 0.5") if return_reason else (merged, None)
 
 
 def plausible_size(inner: np.ndarray, text_xyxy, bubble_xyxy) -> bool:
