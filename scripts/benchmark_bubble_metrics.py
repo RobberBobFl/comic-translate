@@ -224,11 +224,17 @@ def main():
             # Calculate gap_asym
             crop_entry = GLOBAL_MASK_CACHE.get(page_path, b.bubble_xyxy, b.xyxy)
             block_line_asyms = []
-            axis_x = (bx1 + bx2) / 2.0
 
             if crop_entry is not None and lines:
                 ox, oy, cropped_mask = crop_entry
-                _, row_intervals = get_mask_profile(cropped_mask, target_center=(axis_x - ox, (by1 + by2) / 2.0 - oy))
+                if is_shared:
+                    axis_x = ox + cropped_mask.shape[1] / 2.0
+                    axis_y = oy + cropped_mask.shape[0] / 2.0
+                else:
+                    axis_x = (bx1 + bx2) / 2.0
+                    axis_y = (by1 + by2) / 2.0
+
+                _, row_intervals = get_mask_profile(cropped_mask, target_center=(axis_x - ox, axis_y - oy))
 
                 for l_idx, line_str in enumerate(lines):
                     line_w = measure_fn(line_str, chosen_font_sz)

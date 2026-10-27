@@ -246,8 +246,51 @@ def test_wrap_and_layout_block_shared_bubble_uses_legacy(app):
         smart_bubble_layout_enabled=True,
     )
     rendered_text, font_size, rend_w, rend_h, r_box, v_margin, is_smart = res
-    # Shared bubble MUST fall back to legacy!
+    # Shared bubble without recovery split falls back to legacy
     assert is_smart is False
+
+
+def test_wrap_and_layout_block_shared_bubble_smart_when_split(app):
+    from modules.rendering.render import wrap_and_layout_block
+    from modules.rendering.smart_bubble_layout import GLOBAL_MASK_CACHE
+    from modules.utils.textblock import TextBlock
+    from PySide6.QtCore import Qt
+
+    b_shared = [0, 0, 300, 150]
+    blk1 = TextBlock(text_bbox=[20, 20, 120, 100], bubble_bbox=b_shared, text_class="text_bubble")
+    blk1.translation = "Реплика первая"
+    blk2 = TextBlock(text_bbox=[160, 20, 260, 100], bubble_bbox=b_shared, text_class="text_bubble")
+    blk2.translation = "Реплика вторая"
+
+    # Pre-populate lobe mask in mask cache for blk1
+    lobe_mask = np.zeros((150, 300), dtype=np.uint8)
+    lobe_mask[10:130, 10:140] = 1
+    GLOBAL_MASK_CACHE.put("shared.png", b_shared, blk1.xyxy, lobe_mask)
+
+    res = wrap_and_layout_block(
+        blk=blk1,
+        blk_list=[blk1, blk2],
+        image_rgb=None,
+        image_path="shared.png",
+        font_family="Arial",
+        line_spacing=1.0,
+        outline_width=0.0,
+        bold=False,
+        italic=False,
+        underline=False,
+        alignment=Qt.AlignmentFlag.AlignCenter,
+        direction=Qt.LayoutDirection.LeftToRight,
+        max_font_size=20,
+        min_font_size=10,
+        target_lang_code="ru",
+        smart_bubble_layout_enabled=True,
+    )
+    rendered_text, font_size, rend_w, rend_h, r_box, v_margin, is_smart = res
+    assert is_smart is True
+    assert rendered_text != ""
+    pos_x, pos_y, bw, bh = r_box
+    # Verify rendered box is centered near the lobe center (75, 70)
+    assert 50 < pos_x + bw / 2.0 < 100
 
 
 def test_gui_on_blk_rendered_smart_layout(app):

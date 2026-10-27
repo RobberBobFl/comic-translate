@@ -596,9 +596,6 @@ def wrap_and_layout_block(
     if not smart_bubble_layout_enabled:
         return _run_legacy()
 
-    if _is_bubble_shared(blk, blk_list):
-        return _run_legacy()
-
     if getattr(blk, "text_class", None) != "text_bubble" or getattr(blk, "bubble_xyxy", None) is None:
         return _run_legacy()
 
@@ -609,6 +606,8 @@ def wrap_and_layout_block(
         from .smart_bubble_layout import smart_bubble_layout, GLOBAL_MASK_CACHE
         from modules.bubble.recovery import recover_bubble
         from modules.detection.utils.content import get_inpaint_mask
+
+        is_shared = _is_bubble_shared(blk, blk_list)
 
         crop_entry = GLOBAL_MASK_CACHE.get(image_path, blk.bubble_xyxy, blk.xyxy)
         if crop_entry is None:
@@ -625,6 +624,10 @@ def wrap_and_layout_block(
             res = recover_bubble(image_rgb, text_xyxy, bubble_xyxy=bubble_xyxy,
                                  text_mask=text_mask, other_texts=others)
             if res is None or res.get("interior") is None or not res["interior"].any():
+                return _run_legacy()
+
+            # For conjoined bubbles, require a successful split into its own lobe
+            if is_shared and not res.get("split"):
                 return _run_legacy()
 
             full_mask = res["interior"]
@@ -650,7 +653,10 @@ def wrap_and_layout_block(
         )
 
         target_center = None
-        if getattr(blk, "bubble_xyxy", None) is not None:
+        if is_shared:
+            # Anchor to the center of its own separated bubble lobe
+            target_center = (cropped_mask.shape[1] / 2.0, cropped_mask.shape[0] / 2.0)
+        elif getattr(blk, "bubble_xyxy", None) is not None:
             bx1, by1, bx2, by2 = [float(v) for v in blk.bubble_xyxy[:4]]
             target_center = ((bx1 + bx2) / 2.0 - ox, (by1 + by2) / 2.0 - oy)
 
