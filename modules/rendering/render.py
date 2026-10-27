@@ -3,7 +3,7 @@ from typing import Tuple, List, Optional
 
 from PIL import Image, ImageFont, ImageDraw
 from PySide6.QtGui import QFont, QTextDocument,\
-      QTextCursor, QTextBlockFormat, QTextOption
+      QTextCursor, QTextBlockFormat, QTextOption, QFontMetricsF
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
@@ -16,6 +16,7 @@ from modules.utils.language_utils import get_language_code, is_no_space_lang
 
 from dataclasses import dataclass
 import os
+import math
 import logging
 
 logger = logging.getLogger(__name__)
@@ -490,7 +491,8 @@ def pyside_word_wrap(
     # return mutable_message, font_size
 
 def make_qt_text_measurer(font_family: str, bold: bool, italic: bool, underline: bool,
-                          outline_width: float, letter_spacing: float, word_spacing: float):
+                          outline_width: float, letter_spacing: float, word_spacing: float,
+                          return_cap_height: bool = False):
     from PySide6.QtGui import QFontMetricsF
     def measure(txt: str, font_sz: float) -> float:
         effective_family = font_family.strip() if isinstance(font_family, str) and font_family.strip() else QApplication.font().family()
@@ -520,6 +522,20 @@ def make_qt_text_measurer(font_family: str, bold: bool, italic: bool, underline:
             lh += 2 * outline_width
         return lh
 
+    def get_cap_height(font_sz: float) -> float:
+        effective_family = font_family.strip() if isinstance(font_family, str) and font_family.strip() else QApplication.font().family()
+        font = QFont(effective_family, font_sz)
+        font.setBold(bold)
+        font.setItalic(italic)
+        font.setUnderline(underline)
+        fm = QFontMetricsF(font)
+        ch = fm.capHeight()
+        if outline_width > 0:
+            ch += 2.0 * outline_width
+        return ch
+
+    if return_cap_height:
+        return measure, get_line_height, get_cap_height
     return measure, get_line_height
 
 
@@ -543,6 +559,9 @@ def wrap_and_layout_block(
     is_fixed_font: bool = False,
     letter_spacing: float = 0.0,
     word_spacing: float = 0.0,
+    optical_vertical_center: bool = False,
+    ink_bbox_correction: bool = False,
+    bubble_center_mode: str = "bbox",
 ) -> Tuple[str, float, float, float, Tuple[float, float, float, float], float, bool]:
     """Unified entry point for block text wrapping and layout (GUI & Batch).
 
@@ -641,8 +660,13 @@ def wrap_and_layout_block(
         if cropped_mask is None or not cropped_mask.any():
             return _run_legacy()
 
+        optical_vertical_center = bool(
+            optical_vertical_center or os.environ.get("CT_OPTICAL_VERTICAL_CENTER") == "1"
+        )
+        bubble_center_mode = os.environ.get("CT_BUBBLE_CENTER_MODE", bubble_center_mode)
+
         is_russian = bool(target_lang_code and target_lang_code.lower().startswith("ru"))
-        measure_fn, get_lh_fn = make_qt_text_measurer(
+        measure_fn, get_lh_fn, get_cap_h_fn = make_qt_text_measurer(
             font_family=font_family,
             bold=bold,
             italic=italic,
@@ -650,12 +674,21 @@ def wrap_and_layout_block(
             outline_width=outline_width,
             letter_spacing=letter_spacing,
             word_spacing=word_spacing,
+            return_cap_height=True,
         )
 
         target_center = None
         if is_shared:
             # Anchor to the center of its own separated bubble lobe
             target_center = (cropped_mask.shape[1] / 2.0, cropped_mask.shape[0] / 2.0)
+        elif bubble_center_mode == "centroid" and cropped_mask is not None:
+            M = cv2.moments(cropped_mask.astype(np.uint8))
+            if M["m00"] > 0:
+                target_center = (M["m10"] / M["m00"], M["m01"] / M["m00"])
+        elif bubble_center_mode == "inscribed" and cropped_mask is not None:
+            dt = cv2.distanceTransform((cropped_mask > 0).astype(np.uint8), cv2.DIST_L2, 5)
+            _, _, _, max_loc = cv2.minMaxLoc(dt)
+            target_center = (float(max_loc[0]), float(max_loc[1]))
         elif getattr(blk, "bubble_xyxy", None) is not None:
             bx1, by1, bx2, by2 = [float(v) for v in blk.bubble_xyxy[:4]]
             target_center = ((bx1 + bx2) / 2.0 - ox, (by1 + by2) / 2.0 - oy)
@@ -665,12 +698,15 @@ def wrap_and_layout_block(
             interior_mask=cropped_mask,
             measure_fn=measure_fn,
             get_line_height_fn=get_lh_fn,
+            get_cap_height_fn=get_cap_h_fn if optical_vertical_center else None,
             init_font_size=float(max_font_size),
             min_font_size=float(min_font_size),
             is_fixed_font=is_fixed_font,
             is_russian=is_russian,
             init_line_spacing=line_spacing,
             target_center=target_center,
+            optical_vertical_center=optical_vertical_center,
+            bubble_center_mode=bubble_center_mode,
         )
 
         if best_cand is None:
@@ -690,7 +726,80 @@ def wrap_and_layout_block(
 
         item_width = max_line_w + 4.0
         pos_x = cx_full - item_width / 2.0
-        pos_y = cy_full - total_h / 2.0
+
+        if optical_vertical_center:
+            # Stage D.1: Optical vertical center
+            # Center of the block = midpoint between top cap-height of line 0
+            # and baseline of last line, without empty descent and ascent.
+            # Anchor strictly to bubble_cy (bubble_xyxy center):
+            if getattr(blk, "bubble_xyxy", None) is not None:
+                bx1, by1, bx2, by2 = [float(v) for v in blk.bubble_xyxy[:4]]
+                target_cy = (by1 + by2) / 2.0
+            else:
+                target_cy = cy_full
+
+            effective_family = font_family.strip() if isinstance(font_family, str) and font_family.strip() else QApplication.font().family()
+            font_obj = QFont(effective_family, chosen_font_size)
+            font_obj.setBold(bold)
+            font_obj.setItalic(italic)
+            font_obj.setUnderline(underline)
+            fm = QFontMetricsF(font_obj)
+            cap_h = fm.capHeight()
+            ascent = fm.ascent()
+            line_step = math.ceil(fm.lineSpacing() * chosen_line_spacing)
+            n_lines = len(best_cand.lines)
+            pos_y = target_cy - ascent + cap_h / 2.0 - ((n_lines - 1) * line_step) / 2.0
+            rend_h_box = cap_h + (n_lines - 1) * line_step
+        else:
+            pos_y = cy_full - total_h / 2.0
+            rend_h_box = total_h
+
+        ink_bbox_correction = bool(
+            ink_bbox_correction or os.environ.get("CT_INK_BBOX_CORRECTION") == "1"
+        )
+        if ink_bbox_correction:
+            from app.ui.canvas.text_item import TextBlockItem
+            from PySide6.QtWidgets import QGraphicsScene
+            from PySide6.QtGui import QImage, QPainter, QColor, QTextOption
+            from PySide6.QtCore import QPointF
+            bw_m = int(round(item_width)) + 40
+            bh_m = int(round(rend_h_box)) + 60
+            sc = QGraphicsScene(0, 0, bw_m, bh_m)
+            ti = TextBlockItem(
+                text=rendered_text,
+                font_family=font_family,
+                font_size=chosen_font_size,
+                render_color=QColor("#000000"),
+                alignment=alignment,
+                line_spacing=chosen_line_spacing,
+                outline_color=QColor("#FFFFFF") if outline_width > 0 else None,
+                outline_width=outline_width,
+                bold=bold,
+                italic=italic,
+                underline=underline,
+                direction=direction,
+            )
+            ti.document().setDocumentMargin(0.0)
+            opt_d = ti.document().defaultTextOption()
+            opt_d.setWrapMode(QTextOption.WrapMode.NoWrap)
+            ti.document().setDefaultTextOption(opt_d)
+            ti.set_plain_text(rendered_text)
+            ti.setTextWidth(item_width)
+            ti.setPos(QPointF(20, 20))
+            sc.addItem(ti)
+            qi = QImage(bw_m, bh_m, QImage.Format.Format_ARGB32_Premultiplied)
+            qi.fill(Qt.GlobalColor.transparent)
+            qp = QPainter(qi)
+            qp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            sc.render(qp)
+            qp.end()
+            arr_ti = np.frombuffer(qi.bits(), np.uint8).reshape((bh_m, bw_m, 4))
+            ys_ti, _ = np.where(arr_ti[:, :, 3] > 25)
+            if len(ys_ti) > 0:
+                local_ink_cy = (ys_ti.min() + ys_ti.max()) / 2.0
+                offset_from_pos = local_ink_cy - 20.0
+                corrected_pos_y = target_cy - offset_from_pos
+                pos_y = corrected_pos_y
 
         if image_rgb is not None:
             img_h, img_w = image_rgb.shape[:2]
@@ -699,17 +808,26 @@ def wrap_and_layout_block(
                 pos_x = max(4.0, float(img_w) - item_width - 4.0)
             if pos_x < 4.0:
                 pos_x = 4.0
-            if pos_y + total_h > img_h - 4.0:
-                pos_y = max(4.0, float(img_h) - total_h - 4.0)
+            if pos_y + rend_h_box > img_h - 4.0:
+                pos_y = max(4.0, float(img_h) - rend_h_box - 4.0)
             if pos_y < 4.0:
                 pos_y = 4.0
 
+        blk._render_layout_info = {
+            "is_smart": True,
+            "position": (pos_x, pos_y),
+            "width": item_width,
+            "height": rend_h_box,
+            "v_margin": 0.0,
+            "font_size": chosen_font_size,
+            "line_spacing": chosen_line_spacing,
+        }
         return (
             rendered_text,
             chosen_font_size,
             item_width,
-            total_h,
-            (pos_x, pos_y, item_width, total_h),
+            rend_h_box,
+            (pos_x, pos_y, item_width, rend_h_box),
             0.0,
             True
         )
@@ -871,6 +989,7 @@ def manual_wrap(
             word_spacing=word_spacing,
         )
 
+        curr_info = getattr(blk, "_render_layout_info", None) or {}
         blk._render_layout_info = {
             "is_smart": is_smart,
             "position": (r_box[0], r_box[1]),
@@ -878,6 +997,7 @@ def manual_wrap(
             "height": rend_h,
             "v_margin": v_margin,
             "font_size": font_size,
+            "line_spacing": curr_info.get("line_spacing", line_spacing),
         }
 
         main_page.blk_rendered.emit(rendered_text, font_size, blk, image_path)

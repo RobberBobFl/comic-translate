@@ -655,6 +655,7 @@ def smart_bubble_layout(
     interior_mask: np.ndarray,
     measure_fn: Callable[[str, float], float],  # (text, font_size) -> width in px
     get_line_height_fn: Callable[[float, float], float],  # (font_size, line_spacing) -> height in px
+    get_cap_height_fn: Optional[Callable[[float], float]] = None,
     init_font_size: float = 40.0,
     min_font_size: float = 9.0,
     is_fixed_font: bool = False,
@@ -662,6 +663,8 @@ def smart_bubble_layout(
     init_line_spacing: float = 1.2,
     top_k: int = 5,
     target_center: Optional[Tuple[float, float]] = None,
+    optical_vertical_center: bool = False,
+    bubble_center_mode: str = "bbox",
 ) -> Tuple[Optional[LayoutCandidate], list[LayoutCandidate]]:
     """Main entry point for smart bubble layout (pure logic).
     
@@ -787,6 +790,10 @@ def smart_bubble_layout(
 
             lh = get_line_height_fn(font_sz, l_spacing)
             measure_word_fn = lambda w: measure_fn(w, font_sz)
+            if optical_vertical_center:
+                cap_h = get_cap_height_fn(font_sz) if get_cap_height_fn is not None else font_sz * 0.9 + 2.8
+            else:
+                cap_h = None
 
             ys_e = np.where(eroded > 0)[0]
             m_h = ys_e.max() - ys_e.min() if len(ys_e) > 0 else 0
@@ -796,15 +803,21 @@ def smart_bubble_layout(
             step_candidates = []
             axis = cx
 
-            # Vertical search range (1.5): search small dy shifts to maximize bottleneck line width
-            max_v_shift = min(6.0, lh * 0.25)
-            shifts_to_try = [0.0]
-            if max_v_shift >= 1.0:
-                for s in range(1, int(round(max_v_shift)) + 1):
-                    shifts_to_try.extend([-float(s), float(s)])
+            # Vertical search: when optical_vertical_center is True, strict center anchoring is enforced (dy = 0.0)
+            if optical_vertical_center:
+                shifts_to_try = [0.0]
+            else:
+                max_v_shift = min(6.0, lh * 0.25)
+                shifts_to_try = [0.0]
+                if max_v_shift >= 1.0:
+                    for s in range(1, int(round(max_v_shift)) + 1):
+                        shifts_to_try.extend([-float(s), float(s)])
 
             for n in range(min_n, max_n + 1):
-                total_h = n * lh
+                if optical_vertical_center and cap_h is not None:
+                    total_h = cap_h + (n - 1) * lh
+                else:
+                    total_h = n * lh
 
                 best_dy = 0.0
                 best_score = -float('inf')
@@ -819,7 +832,10 @@ def smart_bubble_layout(
 
                     for i in range(n):
                         y_top = curr_y_start + i * lh
-                        y_bottom = y_top + lh
+                        if optical_vertical_center and cap_h is not None:
+                            y_bottom = y_top + cap_h
+                        else:
+                            y_bottom = y_top + lh
                         xl, xr = compute_line_bounds(row_intervals, y_top, y_bottom)
                         # 1.2: If axis exits [xl, xr], width is 0 and configuration is invalid
                         if axis <= xl or axis >= xr:
