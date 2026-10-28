@@ -1,3 +1,4 @@
+import os
 from dataclasses import dataclass, field
 from typing import Optional, List, Any
 from PySide6.QtGui import QColor, QTextFrameFormat
@@ -8,6 +9,16 @@ from app.ui.canvas.text_item import OutlineType
 # as BASE + requested so the document keeps its normal top padding; get_center_
 # v_margin subtracts the base back out.
 FRAME_MARGIN_BASE = 4.0
+
+
+def smart_state_persist_enabled() -> bool:
+    """Whether Smart Layout item state (NoWrap + zero document margin) is saved.
+
+    Default on. CT_SMART_LAYOUT_PERSIST=0 restores the pre-fix behaviour where
+    a reloaded smart item came back as a WordWrap item with the default margin.
+    """
+    value = os.environ.get("CT_SMART_LAYOUT_PERSIST", "1").strip()
+    return value not in ("0", "false", "False", "")
 
 
 def set_center_v_margin(doc, margin: float) -> None:
@@ -68,6 +79,12 @@ class TextItemProperties:
     # Stable identifier linking this text item back to its TextBlock.
     # Empty string for legacy projects that predate this field.
     block_id: str = ""
+
+    # Smart Layout lays the text out with NoWrap and a zero document margin.
+    # That state is what keeps the text box stable across a page switch, so it
+    # travels with the saved item. Old files have no such key and load as
+    # regular WordWrap items, exactly as before.
+    smart_layout: bool = False
 
     # Advanced properties
     selection_outlines: list = field(default_factory=list)
@@ -145,6 +162,7 @@ class TextItemProperties:
         
         # Block linking
         props.block_id = data.get('block_id', '') or ''
+        props.smart_layout = bool(data.get('smart_layout', False))
         
         return props
     
@@ -205,6 +223,8 @@ class TextItemProperties:
         
         # Block linking
         props.block_id = getattr(item, 'block_id', '') or ''
+        props.smart_layout = (smart_state_persist_enabled()
+                              and bool(getattr(item, '_is_smart_layout', False)))
         
         return props
     
@@ -238,6 +258,7 @@ class TextItemProperties:
             'curvature': self.curvature,
             'selection_outlines': self.selection_outlines,
             'block_id': self.block_id,
+            'smart_layout': self.smart_layout,
         }
 
 
