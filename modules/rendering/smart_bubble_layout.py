@@ -749,13 +749,17 @@ def smart_bubble_layout(
         "line_spacing": init_line_spacing,
         "hyphen": is_russian,
     })
-    emergency_steps.append({
-        "name": "Step F (emergency spacing 0.85)",
-        "pad": 1,
-        "font_size": init_font_size if is_fixed_font else round(max(min_font_size, init_font_size * 0.75), 1),
-        "line_spacing": MIN_LINE_SPACING,
-        "hyphen": is_russian,
-    })
+    allow_emergency_spacing = bool(
+        not is_fixed_font or os.environ.get("CT_ALLOW_EMERGENCY_SPACING") == "1"
+    )
+    if allow_emergency_spacing:
+        emergency_steps.append({
+            "name": "Step F (emergency spacing 0.85)",
+            "pad": 1,
+            "font_size": init_font_size if is_fixed_font else round(max(min_font_size, init_font_size * 0.75), 1),
+            "line_spacing": MIN_LINE_SPACING,
+            "hyphen": is_russian,
+        })
     if not is_fixed_font:
         for f in np.linspace(max(min_font_size, init_font_size * 0.70), min_font_size, 3):
             f_round = round(float(f), 1)

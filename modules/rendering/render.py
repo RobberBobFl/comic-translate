@@ -727,23 +727,23 @@ def wrap_and_layout_block(
         item_width = max_line_w + 4.0
         pos_x = cx_full - item_width / 2.0
 
+        effective_family = font_family.strip() if isinstance(font_family, str) and font_family.strip() else QApplication.font().family()
+        font_obj = QFont(effective_family, chosen_font_size)
+        font_obj.setBold(bold)
+        font_obj.setItalic(italic)
+        font_obj.setUnderline(underline)
+        fm = QFontMetricsF(font_obj)
+
+        if not is_shared and getattr(blk, "bubble_xyxy", None) is not None and bubble_center_mode == "bbox":
+            bx1, by1, bx2, by2 = [float(v) for v in blk.bubble_xyxy[:4]]
+            target_cy = (by1 + by2) / 2.0
+        else:
+            target_cy = cy_full
+
         if optical_vertical_center:
             # Stage D.1: Optical vertical center
             # Center of the block = midpoint between top cap-height of line 0
             # and baseline of last line, without empty descent and ascent.
-            # Anchor strictly to bubble_cy (bubble_xyxy center):
-            if getattr(blk, "bubble_xyxy", None) is not None:
-                bx1, by1, bx2, by2 = [float(v) for v in blk.bubble_xyxy[:4]]
-                target_cy = (by1 + by2) / 2.0
-            else:
-                target_cy = cy_full
-
-            effective_family = font_family.strip() if isinstance(font_family, str) and font_family.strip() else QApplication.font().family()
-            font_obj = QFont(effective_family, chosen_font_size)
-            font_obj.setBold(bold)
-            font_obj.setItalic(italic)
-            font_obj.setUnderline(underline)
-            fm = QFontMetricsF(font_obj)
             cap_h = fm.capHeight()
             ascent = fm.ascent()
             line_step = math.ceil(fm.lineSpacing() * chosen_line_spacing)
@@ -751,8 +751,11 @@ def wrap_and_layout_block(
             pos_y = target_cy - ascent + cap_h / 2.0 - ((n_lines - 1) * line_step) / 2.0
             rend_h_box = cap_h + (n_lines - 1) * line_step
         else:
-            pos_y = cy_full - total_h / 2.0
-            rend_h_box = total_h
+            # Fix 4.2: Use exact Qt integer line height when optical center is OFF
+            real_lh = math.ceil(fm.lineSpacing() * chosen_line_spacing)
+            total_real_h = len(best_cand.lines) * real_lh
+            pos_y = target_cy - total_real_h / 2.0
+            rend_h_box = total_real_h
 
         ink_bbox_correction = bool(
             ink_bbox_correction or os.environ.get("CT_INK_BBOX_CORRECTION") == "1"
