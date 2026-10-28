@@ -6,6 +6,7 @@ library, numpy, cv2, and optionally pyphen.
 from __future__ import annotations
 
 import math
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Callable, Tuple, Dict, Optional, Any
@@ -665,6 +666,7 @@ def smart_bubble_layout(
     target_center: Optional[Tuple[float, float]] = None,
     optical_vertical_center: bool = False,
     bubble_center_mode: str = "bbox",
+    enable_vertical_search: bool = False,
 ) -> Tuple[Optional[LayoutCandidate], list[LayoutCandidate]]:
     """Main entry point for smart bubble layout (pure logic).
     
@@ -803,15 +805,16 @@ def smart_bubble_layout(
             step_candidates = []
             axis = cx
 
-            # Vertical search: when optical_vertical_center is True, strict center anchoring is enforced (dy = 0.0)
-            if optical_vertical_center:
-                shifts_to_try = [0.0]
-            else:
+            # Vertical search (Fix 4.1): disabled by default, enabled only if enable_vertical_search=True or CT_SMART_VERTICAL_SEARCH=1
+            allow_v_search = bool(enable_vertical_search or os.environ.get("CT_SMART_VERTICAL_SEARCH") == "1")
+            if allow_v_search and not optical_vertical_center:
                 max_v_shift = min(6.0, lh * 0.25)
                 shifts_to_try = [0.0]
                 if max_v_shift >= 1.0:
                     for s in range(1, int(round(max_v_shift)) + 1):
                         shifts_to_try.extend([-float(s), float(s)])
+            else:
+                shifts_to_try = [0.0]
 
             for n in range(min_n, max_n + 1):
                 if optical_vertical_center and cap_h is not None:
