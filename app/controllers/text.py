@@ -247,6 +247,8 @@ class TextController:
                 properties.position = (bx, by)
                 properties.width = bw
                 properties.v_margin = 0.0
+                if "line_spacing" in layout_info:
+                    properties.line_spacing = float(layout_info["line_spacing"])
             except Exception as e:
                 import logging
                 logging.getLogger(__name__).warning("Failed to unpack smart layout info: %s, falling back to legacy", e)
@@ -267,6 +269,7 @@ class TextController:
                     opt = text_item.document().defaultTextOption()
                     opt.setWrapMode(QTextOption.WrapMode.NoWrap)
                     text_item.document().setDefaultTextOption(opt)
+                    text_item.document().setDocumentMargin(0.0)
                 except Exception as e:
                     import logging
                     logging.getLogger(__name__).warning("Failed to set NoWrap on smart text item: %s", e)
@@ -1750,6 +1753,7 @@ class TextController:
                         opt = text_item.document().defaultTextOption()
                         opt.setWrapMode(QTextOption.WrapMode.NoWrap)
                         text_item.document().setDefaultTextOption(opt)
+                        text_item.document().setDocumentMargin(0.0)
                     except Exception:
                         pass
                 if v_margin > 0:

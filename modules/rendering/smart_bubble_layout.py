@@ -6,12 +6,16 @@ library, numpy, cv2, and optionally pyphen.
 from __future__ import annotations
 
 import math
+import os
 import re
+import logging
 from dataclasses import dataclass, field
 from typing import Callable, Tuple, Dict, Optional, Any
 
 import cv2
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 # Try importing pyphen for Russian syllable hyphenation
 try:
@@ -25,6 +29,7 @@ except Exception:
 # -----------------------------------------------------------------------------
 # Tunable Constants
 # -----------------------------------------------------------------------------
+AIR_FONT_HEIGHT_RATIO = 0.65        # k * font_size for minimum padding air
 PAD_STEP_A = 3               # Step A: 3px padding
 PAD_STEP_D = 1               # Step D: 1px padding
 MIN_LINE_SPACING = 0.85      # Minimum proportional line spacing
@@ -64,9 +69,11 @@ class LayoutCandidate:
     center_y: float
     lines_info: list[dict] = field(default_factory=list)
     step_name: str = ""
+    not_fitting: bool = False
+    failure_reason: str = ""
 
     def to_rendered_text(self) -> str:
-        return "\n".join(self.lines)
+        return "\n".join([line.rstrip() for line in self.lines])
 
 
 # -----------------------------------------------------------------------------
@@ -128,9 +135,16 @@ GLOBAL_MASK_CACHE = BubbleMaskCache()
 # -----------------------------------------------------------------------------
 # 2. Mask Profile & Geometry Analysis
 # -----------------------------------------------------------------------------
-def get_mask_profile(mask: np.ndarray) -> Tuple[Optional[Tuple[float, float]], Dict[int, Tuple[int, int]]]:
+def get_mask_profile(
+    mask: np.ndarray,
+    target_center: Optional[Tuple[float, float]] = None,
+) -> Tuple[Optional[Tuple[float, float]], Dict[int, Tuple[int, int]]]:
     """Calculate the central point and the horizontal interval for each row.
-    
+
+    If target_center=(tc_x, tc_y) is provided (e.g. from the bubble detector's bbox),
+    and has adequate clearance inside the mask, it is used as the anchor center (cx, cy).
+    Otherwise, falls back to the mask's maximal inscribed disk / centroid blend.
+
     Returns:
         ((cx, cy), row_intervals)
         where row_intervals is {y: (x_min, x_max)} for rows that intersect
@@ -138,6 +152,8 @@ def get_mask_profile(mask: np.ndarray) -> Tuple[Optional[Tuple[float, float]], D
     """
     if mask is None or not mask.any():
         return None, {}
+
+    H, W = mask.shape
 
     # Find center via distance transform (center of maximal inscribed disk)
     dt = cv2.distanceTransform((mask > 0).astype(np.uint8), cv2.DIST_L2, 5)
@@ -150,19 +166,23 @@ def get_mask_profile(mask: np.ndarray) -> Tuple[Optional[Tuple[float, float]], D
     if M["m00"] > 0:
         cx_mom = float(M["m10"] / M["m00"])
         cy_mom = float(M["m01"] / M["m00"])
-        mom_y = int(np.clip(round(cy_mom), 0, mask.shape[0] - 1))
-        mom_x = int(np.clip(round(cx_mom), 0, mask.shape[1] - 1))
+        mom_y = int(np.clip(round(cy_mom), 0, H - 1))
+        mom_x = int(np.clip(round(cx_mom), 0, W - 1))
         # If centroid is well inside the interior (clearance >= 70% of max radius),
         # use a centroid-dominant blend to avoid tail/oval skew while remaining deep inside:
         if max_radius > 0 and dt[mom_y, mom_x] >= 0.70 * max_radius:
-            cx = 0.80 * cx_mom + 0.20 * cx_dt
-            cy = 0.80 * cy_mom + 0.20 * cy_dt
+            cx_fallback = 0.80 * cx_mom + 0.20 * cx_dt
+            cy_fallback = 0.80 * cy_mom + 0.20 * cy_dt
         else:
-            cx, cy = cx_dt, cy_dt
+            cx_fallback, cy_fallback = cx_dt, cy_dt
     else:
-        cx, cy = cx_dt, cy_dt
+        cx_fallback, cy_fallback = cx_dt, cy_dt
 
-    H, W = mask.shape
+    cx, cy = cx_fallback, cy_fallback
+
+    # If target_center is provided, strictly anchor center to bubble_xyxy without clearance or blend
+    if target_center is not None:
+        cx, cy = float(target_center[0]), float(target_center[1])
     row_intervals: Dict[int, Tuple[int, int]] = {}
 
     for y in range(H):
@@ -227,15 +247,34 @@ def compute_line_bounds(
 # -----------------------------------------------------------------------------
 # 3. Russian Hyphenation & Word Splitting Rules
 # -----------------------------------------------------------------------------
-def get_syllable_hyphenations(word: str) -> list[tuple[str, str]]:
+def _glued_hyphens_enabled() -> bool:
+    return os.environ.get("CT_SMART_GLUED_HYPHENS", "1").strip() not in ("0", "false", "False", "")
+
+
+def get_syllable_hyphenations(word: str, tier: int = 0, allow_glued: bool = True) -> list[tuple[str, str]]:
     """Return valid (prefix, suffix) hyphenation splits for a Russian word.
-    
-    Rules enforced:
-    - Minimum 2 letters before and after.
-    - Do not detach й, ь, ъ from preceding letter (suffix cannot start with й, ь, ъ).
-    - Words with hyphens (e.g. кто-то) split ONLY by the existing hyphen.
-    - Abbreviations (e.g. СССР), numbers, URLs are NOT split.
+
+    ``tier`` relaxes the typographic rules stepwise:
+      0 (strict): at least 2 letters before and after (default).
+      1: at least 2 letters before, 1 after.
+      2: at least 1 letter before and after.
+
+    Tokens produced by RU glue (e.g. "и отполировать") contain a space. Only
+    the last sub-word is hyphenated; the glue words stay on the same line, so
+    a preposition still cannot end a line. ``allow_glued`` lets strict ladder
+    steps keep their historical behaviour and reserves glued splits for the
+    fallback pass.
     """
+    if " " in word.strip():
+        if not (allow_glued and _glued_hyphens_enabled()):
+            return []
+        lead, last = word.rsplit(" ", 1)
+        return [(f"{lead} {pref}", suff)
+                for pref, suff in _hyphenate_single_word(last, tier)]
+    return _hyphenate_single_word(word, tier)
+
+
+def _hyphenate_single_word(word: str, tier: int = 0) -> list[tuple[str, str]]:
     # Clean trailing punctuation for syllable inspection
     m = re.match(r"^([^\w]*)([\w-]+)([^\w]*)$", word, re.UNICODE)
     if not m:
@@ -272,13 +311,15 @@ def get_syllable_hyphenations(word: str) -> list[tuple[str, str]]:
 
     splits = []
     forbidden_suffix_start = {"й", "ь", "ъ", "Й", "Ь", "Ъ"}
+    min_pref = 1 if tier >= 2 else 2
+    min_suff = 1 if tier >= 1 else 2
 
     for i in range(1, len(syllables)):
         pref = "".join(syllables[:i])
         suff = "".join(syllables[i:])
 
-        # Rule: min 2 letters before and after
-        if len(pref) < 2 or len(suff) < 2:
+        # Rule: minimum letters before and after (relaxed by tier)
+        if len(pref) < min_pref or len(suff) < min_suff:
             continue
 
         # Rule: do not detach й, ь, ъ (suffix cannot start with them)
@@ -383,6 +424,8 @@ def solve_dp_layout(
     allow_hyphenation: bool = False,
     is_russian: bool = False,
     forced_breaks: Optional[set[int]] = None,
+    hyphen_tier: int = 0,
+    allow_glued_hyphens: bool = True,
 ) -> Optional[Tuple[list[str], list[dict], float]]:
     """Solve line layout using Dynamic Programming.
     
@@ -410,7 +453,8 @@ def solve_dp_layout(
     hyphen_options: Dict[str, list[tuple[str, str]]] = {}
     if allow_hyphenation and is_russian:
         for t in tokens:
-            hyphen_options[t] = get_syllable_hyphenations(t)
+            hyphen_options[t] = get_syllable_hyphenations(
+                t, tier=hyphen_tier, allow_glued=allow_glued_hyphens)
 
     # State: (line_idx, token_idx, pending_prefix)
     # To keep DP tractable and fast:
@@ -506,6 +550,7 @@ def solve_dp_layout(
                             "avail_width": avail_w,
                             "slack": cand_slack,
                             "has_hyphen": True,
+                            "hyphen_tier": hyphen_tier,
                         }
                         cand_key = (curr_t + 1, suff)
                         if cand_key not in next_states or total_cand_cost < next_states[cand_key][0]:
@@ -617,8 +662,9 @@ def evaluate_candidate(
         + line_count_cost
     )
 
+    cleaned_lines = [l.rstrip() for l in lines]
     return LayoutCandidate(
-        lines=lines,
+        lines=cleaned_lines,
         font_size=font_size,
         line_spacing=line_spacing,
         margin=margin,
@@ -636,17 +682,72 @@ def evaluate_candidate(
     )
 
 
+def _ink_strip_span(
+    row_intervals: Dict[int, Tuple[int, int]],
+    y_top: float,
+    y_bottom: float,
+    cx: float,
+    trim_top: int = 0,
+    trim_bottom: int = 0,
+    union: bool = False,
+) -> Tuple[float, Tuple[float, float]]:
+    """Symmetric line width available on the ink strip of a single line.
+
+    The cap strip of a line reaches into the bubble shoulders, where the mask
+    is narrower than where the glyphs actually live. ``trim_top``/``trim_bottom``
+    drop the rows of the shoulder; ``union`` uses the bbox of the strip instead
+    of the strict intersection. Returns (width, (x_left, x_right)) or (0, (0, 0)).
+    """
+    ys = list(range(int(math.floor(y_top)), int(math.ceil(y_bottom))))
+    if trim_top:
+        ys = ys[trim_top:]
+    if trim_bottom:
+        ys = ys[:-trim_bottom] if trim_bottom < len(ys) else []
+    if not ys:
+        return 0.0, (0.0, 0.0)
+
+    x_left, x_right = -float("inf"), float("inf")
+    lefts: list[int] = []
+    rights: list[int] = []
+    for y in ys:
+        interval = row_intervals.get(y)
+        if interval is None:
+            return 0.0, (0.0, 0.0)
+        lefts.append(interval[0])
+        rights.append(interval[1])
+        x_left = max(x_left, interval[0])
+        x_right = min(x_right, interval[1])
+
+    if union:
+        x_left, x_right = float(min(lefts)), float(max(rights))
+
+    if x_right <= x_left or cx <= x_left or cx >= x_right:
+        return 0.0, (0.0, 0.0)
+
+    w = 2.0 * min(cx - x_left, x_right - cx)
+    if w <= 0.0:
+        return 0.0, (0.0, 0.0)
+    return w, (cx - w / 2.0, cx + w / 2.0)
+
+
 def smart_bubble_layout(
     text: str,
     interior_mask: np.ndarray,
     measure_fn: Callable[[str, float], float],  # (text, font_size) -> width in px
     get_line_height_fn: Callable[[float, float], float],  # (font_size, line_spacing) -> height in px
+    get_cap_height_fn: Optional[Callable[[float], float]] = None,
     init_font_size: float = 40.0,
     min_font_size: float = 9.0,
     is_fixed_font: bool = False,
     is_russian: bool = True,
     init_line_spacing: float = 1.2,
     top_k: int = 5,
+    target_center: Optional[Tuple[float, float]] = None,
+    optical_vertical_center: bool = False,
+    bubble_center_mode: str = "bbox",
+    enable_vertical_search: bool = False,
+    get_line_step_fn: Optional[Callable[[float, float], float]] = None,
+    enable_ink_strip_fallback: Optional[bool] = None,
 ) -> Tuple[Optional[LayoutCandidate], list[LayoutCandidate]]:
     """Main entry point for smart bubble layout (pure logic).
     
@@ -674,8 +775,10 @@ def smart_bubble_layout(
     mask_h = float(ys.max() - ys.min() + 1)
     min_dim = min(mask_w, mask_h)
 
-    # Base padding: ~10-12% of min(mask_w, mask_h), clamped between 8 and 24 px
-    base_pad = int(round(np.clip(0.11 * min_dim, 8.0, 24.0)))
+    # Base padding: max(~11% of min_dim, k * font_size), clamped between 8 and 26 px
+    bubble_ratio_pad = 0.11 * min_dim
+    font_pad = AIR_FONT_HEIGHT_RATIO * init_font_size
+    base_pad = int(round(np.clip(max(bubble_ratio_pad, font_pad), 8.0, 26.0)))
 
     primary_steps = []
     # Step A: comfort padding, initial font, initial spacing, no hyphens
@@ -727,13 +830,17 @@ def smart_bubble_layout(
         "line_spacing": init_line_spacing,
         "hyphen": is_russian,
     })
-    emergency_steps.append({
-        "name": "Step F (emergency spacing 0.85)",
-        "pad": 1,
-        "font_size": init_font_size if is_fixed_font else round(max(min_font_size, init_font_size * 0.75), 1),
-        "line_spacing": MIN_LINE_SPACING,
-        "hyphen": is_russian,
-    })
+    allow_emergency_spacing = bool(
+        not is_fixed_font or os.environ.get("CT_ALLOW_EMERGENCY_SPACING") == "1"
+    )
+    if allow_emergency_spacing:
+        emergency_steps.append({
+            "name": "Step F (emergency spacing 0.85)",
+            "pad": 1,
+            "font_size": init_font_size if is_fixed_font else round(max(min_font_size, init_font_size * 0.75), 1),
+            "line_spacing": MIN_LINE_SPACING,
+            "hyphen": is_russian,
+        })
     if not is_fixed_font:
         for f in np.linspace(max(min_font_size, init_font_size * 0.70), min_font_size, 3):
             f_round = round(float(f), 1)
@@ -763,13 +870,17 @@ def smart_bubble_layout(
             if not eroded.any():
                 continue
 
-            center, row_intervals = get_mask_profile(eroded)
+            center, row_intervals = get_mask_profile(eroded, target_center=target_center)
             if center is None:
                 continue
             cx, cy = center
 
             lh = get_line_height_fn(font_sz, l_spacing)
             measure_word_fn = lambda w: measure_fn(w, font_sz)
+            if optical_vertical_center:
+                cap_h = get_cap_height_fn(font_sz) if get_cap_height_fn is not None else font_sz * 0.9 + 2.8
+            else:
+                cap_h = None
 
             ys_e = np.where(eroded > 0)[0]
             m_h = ys_e.max() - ys_e.min() if len(ys_e) > 0 else 0
@@ -777,26 +888,67 @@ def smart_bubble_layout(
 
             min_n = max(1, len(forced_breaks) + 1)
             step_candidates = []
-            for n in range(min_n, max_n + 1):
-                total_h = n * lh
-                y_start = cy - total_h / 2.0
+            axis = cx
 
+            # Vertical search (Fix 4.1): disabled by default, enabled only if enable_vertical_search=True or CT_SMART_VERTICAL_SEARCH=1
+            allow_v_search = bool(enable_vertical_search or os.environ.get("CT_SMART_VERTICAL_SEARCH") == "1")
+            if allow_v_search and not optical_vertical_center:
+                max_v_shift = min(6.0, lh * 0.25)
+                shifts_to_try = [0.0]
+                if max_v_shift >= 1.0:
+                    for s in range(1, int(round(max_v_shift)) + 1):
+                        shifts_to_try.extend([-float(s), float(s)])
+            else:
+                shifts_to_try = [0.0]
+
+            for n in range(min_n, max_n + 1):
+                if optical_vertical_center and cap_h is not None:
+                    total_h = cap_h + (n - 1) * lh
+                else:
+                    total_h = n * lh
+
+                best_dy = 0.0
+                best_score = -float('inf')
                 avail_widths = []
                 bounds_list = []
-                valid_geometry = True
 
-                for i in range(n):
-                    y_top = y_start + i * lh
-                    y_bottom = y_top + lh
-                    xl, xr = compute_line_bounds(row_intervals, y_top, y_bottom)
-                    w = xr - xl
-                    if w <= 0:
-                        valid_geometry = False
-                        break
-                    avail_widths.append(w)
-                    bounds_list.append((xl, xr))
+                for dy in shifts_to_try:
+                    curr_y_start = (cy + dy) - total_h / 2.0
+                    curr_widths = []
+                    curr_bounds = []
+                    geom_ok = True
 
-                if not valid_geometry:
+                    for i in range(n):
+                        y_top = curr_y_start + i * lh
+                        if optical_vertical_center and cap_h is not None:
+                            y_bottom = y_top + cap_h
+                        else:
+                            y_bottom = y_top + lh
+                        xl, xr = compute_line_bounds(row_intervals, y_top, y_bottom)
+                        # 1.2: If axis exits [xl, xr], width is 0 and configuration is invalid
+                        if axis <= xl or axis >= xr:
+                            geom_ok = False
+                            break
+                        # 1.1: Shared center axis: 2 * min(axis - xl, xr - axis)
+                        w_sym = 2.0 * min(axis - xl, xr - axis)
+                        if w_sym <= 0.0:
+                            geom_ok = False
+                            break
+                        curr_widths.append(w_sym)
+                        # 1.4: Line bounds strictly centered on axis
+                        curr_bounds.append((axis - w_sym / 2.0, axis + w_sym / 2.0))
+
+                    if geom_ok:
+                        min_w = min(curr_widths)
+                        # Score: maximize bottleneck width with slight preference for dy=0
+                        score = min_w - abs(dy) * 0.15
+                        if score > best_score:
+                            best_score = score
+                            best_dy = dy
+                            avail_widths = curr_widths
+                            bounds_list = curr_bounds
+
+                if not avail_widths:
                     continue
 
                 res = solve_dp_layout(
@@ -806,6 +958,7 @@ def smart_bubble_layout(
                     allow_hyphenation=allow_hyphen,
                     is_russian=is_russian,
                     forced_breaks=forced_breaks,
+                    allow_glued_hyphens=False,
                 )
                 if res is None:
                     continue
@@ -816,8 +969,8 @@ def smart_bubble_layout(
                     lines_info=infos,
                     line_bounds=bounds_list,
                     eroded_mask=eroded,
-                    cx=cx,
-                    cy=cy,
+                    cx=axis,
+                    cy=cy + best_dy,
                     font_size=font_sz,
                     line_spacing=l_spacing,
                     margin=pad,
@@ -843,11 +996,121 @@ def smart_bubble_layout(
     if best_candidate is None:
         best_candidate = _eval_steps(emergency_steps)
 
-    # 3. Fallback to candidate with minimal overflow
+    # 2b. Step H: rebuild availability from the real ink strips of each line.
+    # Only runs when every strict candidate failed, so fitting blocks keep the
+    # exact layout they had before. The strict line-box intersection over the
+    # full cap strip reaches into the bubble shoulders; the ink strip trims the
+    # shoulder rows on the first/last line and uses the strip bbox in between.
+    if best_candidate is None:
+        if enable_ink_strip_fallback is None:
+            env = os.environ.get("CT_SMART_INK_STRIP_AVAIL")
+            ink_strip_enabled = (env is None or env.strip() not in ("0", "false", "False"))
+        else:
+            ink_strip_enabled = bool(enable_ink_strip_fallback)
+
+        if ink_strip_enabled and is_russian and optical_vertical_center:
+            pad = 1
+            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1))
+            eroded_h = cv2.erode((interior_mask > 0).astype(np.uint8), k)
+            center_h, rows_h = get_mask_profile(eroded_h, target_center=target_center)
+            if eroded_h.any() and center_h is not None:
+                cx_h, cy_h = center_h
+                font_sz = init_font_size
+                l_spacing = init_line_spacing
+                if get_line_step_fn is not None:
+                    step_h = float(get_line_step_fn(font_sz, l_spacing))
+                else:
+                    step_h = float(get_line_height_fn(font_sz, l_spacing))
+                cap_h = get_cap_height_fn(font_sz) if get_cap_height_fn is not None else font_sz * 0.9 + 2.8
+                measure_word_fn = lambda w: measure_fn(w, font_sz)
+                ys_h = np.where(eroded_h > 0)[0]
+                m_h = ys_h.max() - ys_h.min() if len(ys_h) > 0 else 0
+                max_n_h = max(1, int(max(0.0, m_h - cap_h) // max(1.0, step_h)) + 1)
+                min_n_h = max(1, len(forced_breaks) + 1)
+
+                fitting_h: list[LayoutCandidate] = []
+                for n in range(min_n_h, max_n_h + 1):
+                    total_h = cap_h + (n - 1) * step_h
+                    y0 = cy_h - total_h / 2.0
+                    widths: list[float] = []
+                    bounds: list[Tuple[float, float]] = []
+                    geom_ok = True
+                    for i in range(n):
+                        y_top = y0 + i * step_h
+                        y_bottom = y_top + cap_h
+                        if i == 0:
+                            w, b = _ink_strip_span(rows_h, y_top, y_bottom, cx_h,
+                                                   trim_top=3, union=False)
+                        elif i == n - 1:
+                            w, b = _ink_strip_span(rows_h, y_top, y_bottom, cx_h,
+                                                   trim_bottom=1, union=False)
+                        else:
+                            w, b = _ink_strip_span(rows_h, y_top, y_bottom, cx_h,
+                                                   union=True)
+                        if w <= 0.0:
+                            geom_ok = False
+                            break
+                        widths.append(w)
+                        bounds.append(b)
+                    if not geom_ok:
+                        continue
+
+                    for tier in (0, 1, 2):
+                        res = solve_dp_layout(
+                            tokens=tokens,
+                            line_avail_widths=widths,
+                            measure_fn=measure_word_fn,
+                            allow_hyphenation=True,
+                            is_russian=is_russian,
+                            forced_breaks=forced_breaks,
+                            hyphen_tier=tier,
+                            allow_glued_hyphens=True,
+                        )
+                        if res is None:
+                            continue
+                        lines, infos, _ = res
+                        cand = evaluate_candidate(
+                            lines=lines,
+                            lines_info=infos,
+                            line_bounds=bounds,
+                            eroded_mask=eroded_h,
+                            cx=cx_h,
+                            cy=cy_h,
+                            font_size=font_sz,
+                            line_spacing=l_spacing,
+                            margin=pad,
+                            step_name=f"Step H (ink strip, n={n}, tier {tier})",
+                            mask_w=mask_w,
+                            mask_h=mask_h,
+                            lh=step_h,
+                        )
+                        if cand.fits:
+                            fitting_h.append(cand)
+                            candidates.append(cand)
+
+                if fitting_h:
+                    fitting_h.sort(key=lambda c: c.total_score)
+                    best_candidate = fitting_h[0]
+
+    # 3. Fallback to candidate with minimal overflow. If nothing fits even after
+    # Step H, keep the least-overflowing candidate but mark it as not fitting;
+    # the font size and spacing are never changed automatically beyond the
+    # fixed-font ladder above.
     if candidates:
         candidates.sort(key=lambda c: (c.ink_outside_ratio, c.total_score))
         if best_candidate is None:
             best_candidate = candidates[0]
+            best_candidate.not_fitting = True
+            best_candidate.failure_reason = (
+                f"no candidate fits; tried {len(candidates)} candidates, "
+                f"best overflow {best_candidate.ink_outside_ratio:.4f} "
+                f"at {best_candidate.step_name}"
+            )
+            logger.warning(
+                "smart layout not fitting: %s (mask %.0fx%.0f, font %.1f, lines %d)",
+                best_candidate.failure_reason, mask_w, mask_h,
+                best_candidate.font_size, best_candidate.n_lines,
+            )
 
     top_candidates = candidates[:top_k]
     return best_candidate, top_candidates

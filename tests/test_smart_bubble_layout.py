@@ -1,7 +1,9 @@
 """Unit tests for modules/rendering/smart_bubble_layout.py without Qt dependencies."""
+import os
+
 import cv2
 import numpy as np
-import pytest
+from PySide6 import QtCore
 
 from modules.rendering.smart_bubble_layout import (
     smart_bubble_layout,
@@ -61,6 +63,130 @@ def test_russian_hyphenation_rules():
     assert get_syllable_hyphenations("12345") == []
     assert get_syllable_hyphenations("СССР") == []
     assert get_syllable_hyphenations("https://test.com") == []
+
+
+def test_glued_phrase_hyphenation():
+    # Glue tokens keep the preposition on the line; only the last sub-word
+    # may be split, so the preposition never ends a line.
+    splits = get_syllable_hyphenations("и отполировать")
+    assert ("и отпо-", "лировать") in splits
+    for pref, suff in splits:
+        assert pref.startswith("и ")
+        assert not pref.endswith("и ")
+
+    splits = get_syllable_hyphenations("до блеска,")
+    assert splits and all(pref.startswith("до ") and suff.endswith(",")
+                          for pref, suff in splits)
+
+    # Opt-out flag disables splits inside glued phrases only
+    os.environ["CT_SMART_GLUED_HYPHENS"] = "0"
+    try:
+        assert get_syllable_hyphenations("и отполировать") == []
+        assert get_syllable_hyphenations("отполировать") != []
+    finally:
+        os.environ.pop("CT_SMART_GLUED_HYPHENS", None)
+
+    # Strict ladder steps keep historical behaviour; the fallback pass opts in.
+    assert get_syllable_hyphenations("и отполировать", allow_glued=False) == []
+    assert get_syllable_hyphenations("и отполировать", allow_glued=True) != []
+
+
+def test_hyphen_tier_is_recorded():
+    from modules.rendering.smart_bubble_layout import solve_dp_layout
+
+    tokens = prepare_tokens_with_glue("и отполировать до блеска", is_russian=True)
+    result = solve_dp_layout(
+        tokens,
+        [80.0, 200.0],
+        lambda t: len(t) * 10.0,
+        allow_hyphenation=True,
+        is_russian=True,
+        hyphen_tier=1,
+    )
+    assert result is not None
+    _, infos, _ = result
+    hyphen_infos = [i for i in infos if i.get("has_hyphen")]
+    assert hyphen_infos
+    assert all(i["hyphen_tier"] == 1 for i in hyphen_infos)
+
+
+def _shoulder_mask():
+    """Ellipse body with a narrow tail above it (like a speech-bubble tail).
+
+    The tail makes the full-line-box bands of the first lines land on the
+    shoulder, which is exactly the case Step H is meant to rescue.
+    """
+    rw, rh, cy_body = 120, 67, 160
+    mask = np.zeros((240, 2 * rw), dtype=np.uint8)
+    cv2.ellipse(mask, (rw, cy_body), (rw - 1, rh - 1), 0, 0, 360, 255, -1)
+    mask[0:94, rw - 7:rw + 7] = 255
+    return mask, (rw, cy_body)
+
+
+def _run_smart(mask, center, text, enable_ink_strip, get_step=None):
+    return smart_bubble_layout(
+        text=text,
+        interior_mask=mask,
+        measure_fn=lambda t, f: len(t) * f * 0.6,
+        get_line_height_fn=lambda f, ls: 30.0,   # inflated line box, as before the fix
+        get_cap_height_fn=lambda f: f * 0.9,
+        init_font_size=16,
+        min_font_size=16,
+        is_fixed_font=True,
+        is_russian=True,
+        init_line_spacing=1.0,
+        target_center=center,
+        optical_vertical_center=True,
+        get_line_step_fn=get_step,
+        enable_ink_strip_fallback=enable_ink_strip,
+    )
+
+
+def test_ink_strip_fallback_rescues_shoulder_layout():
+    mask, center = _shoulder_mask()
+    text = "А я могу представить сколько бед он способен натворить и еще пару слов для длины"
+
+    best_off, _ = _run_smart(mask, center, text, enable_ink_strip=False)
+    assert best_off is not None
+    assert not best_off.fits
+    assert best_off.not_fitting
+    assert "no candidate fits" in best_off.failure_reason
+
+    best_on, _ = _run_smart(mask, center, text, enable_ink_strip=True,
+                            get_step=lambda f, ls: 20.0)
+    assert best_on is not None
+    assert best_on.fits
+    assert not best_on.not_fitting
+    assert best_on.step_name.startswith("Step H")
+    assert best_on.n_lines == 5
+
+    # Env flag mirrors the explicit argument.
+    os.environ["CT_SMART_INK_STRIP_AVAIL"] = "0"
+    try:
+        best_env, _ = _run_smart(mask, center, text, enable_ink_strip=None,
+                                 get_step=lambda f, ls: 20.0)
+        assert best_env.not_fitting
+    finally:
+        os.environ.pop("CT_SMART_INK_STRIP_AVAIL", None)
+
+
+def test_ink_strip_span_semantics():
+    from modules.rendering.smart_bubble_layout import _ink_strip_span
+
+    # Narrow shoulders at the band edges, wide middle.
+    rows = {10: (40, 60), 11: (20, 80), 12: (10, 90), 13: (20, 80), 14: (40, 60)}
+    strict_w, strict_b = _ink_strip_span(rows, 10, 15, cx=50)
+    union_w, _ = _ink_strip_span(rows, 10, 15, cx=50, union=True)
+    trimmed_w, _ = _ink_strip_span(rows, 10, 15, cx=50, trim_top=1, trim_bottom=1)
+    assert strict_w == 2 * min(50 - 40, 60 - 50)      # narrowest rows
+    assert union_w == 2 * min(50 - 10, 90 - 50)       # bbox of the strip
+    assert trimmed_w == 2 * min(50 - 20, 80 - 50)     # shoulders dropped
+    assert strict_b == (40.0, 60.0)
+
+    # Axis outside the mask: no availability.
+    assert _ink_strip_span(rows, 10, 15, cx=200) == (0.0, (0.0, 0.0))
+    # Missing rows: no availability.
+    assert _ink_strip_span(rows, 9, 15, cx=50) == (0.0, (0.0, 0.0))
 
 
 def test_prepare_tokens_with_glue():
@@ -246,8 +372,51 @@ def test_wrap_and_layout_block_shared_bubble_uses_legacy(app):
         smart_bubble_layout_enabled=True,
     )
     rendered_text, font_size, rend_w, rend_h, r_box, v_margin, is_smart = res
-    # Shared bubble MUST fall back to legacy!
+    # Shared bubble without recovery split falls back to legacy
     assert is_smart is False
+
+
+def test_wrap_and_layout_block_shared_bubble_smart_when_split(app):
+    from modules.rendering.render import wrap_and_layout_block
+    from modules.rendering.smart_bubble_layout import GLOBAL_MASK_CACHE
+    from modules.utils.textblock import TextBlock
+    from PySide6.QtCore import Qt
+
+    b_shared = [0, 0, 300, 150]
+    blk1 = TextBlock(text_bbox=[20, 20, 120, 100], bubble_bbox=b_shared, text_class="text_bubble")
+    blk1.translation = "Реплика первая"
+    blk2 = TextBlock(text_bbox=[160, 20, 260, 100], bubble_bbox=b_shared, text_class="text_bubble")
+    blk2.translation = "Реплика вторая"
+
+    # Pre-populate lobe mask in mask cache for blk1
+    lobe_mask = np.zeros((150, 300), dtype=np.uint8)
+    lobe_mask[10:130, 10:140] = 1
+    GLOBAL_MASK_CACHE.put("shared.png", b_shared, blk1.xyxy, lobe_mask)
+
+    res = wrap_and_layout_block(
+        blk=blk1,
+        blk_list=[blk1, blk2],
+        image_rgb=None,
+        image_path="shared.png",
+        font_family="Arial",
+        line_spacing=1.0,
+        outline_width=0.0,
+        bold=False,
+        italic=False,
+        underline=False,
+        alignment=Qt.AlignmentFlag.AlignCenter,
+        direction=Qt.LayoutDirection.LeftToRight,
+        max_font_size=20,
+        min_font_size=10,
+        target_lang_code="ru",
+        smart_bubble_layout_enabled=True,
+    )
+    rendered_text, font_size, rend_w, rend_h, r_box, v_margin, is_smart = res
+    assert is_smart is True
+    assert rendered_text != ""
+    pos_x, pos_y, bw, bh = r_box
+    # Verify rendered box is centered near the lobe center (75, 70)
+    assert 50 < pos_x + bw / 2.0 < 100
 
 
 def test_gui_on_blk_rendered_smart_layout(app):
@@ -410,6 +579,115 @@ def test_comfort_first_padding_clamping():
     assert best is not None
     # Comfort pad for min_dim ~ 80 should be between 8 and 24
     assert 8 <= best.margin <= 24
+
+
+def test_target_center_in_mask():
+    from modules.rendering.smart_bubble_layout import get_mask_profile
+    mask = np.zeros((100, 200), dtype=np.uint8)
+    mask[20:80, 40:160] = 1
+
+    # Desired center slightly offset from mask centroid but with great clearance
+    target = (105.0, 52.0)
+    center, _ = get_mask_profile(mask, target_center=target)
+    assert center is not None
+    assert abs(center[0] - target[0]) < 1e-3
+    assert abs(center[1] - target[1]) < 1e-3
+
+
+def test_target_center_outside_mask_fallback():
+    from modules.rendering.smart_bubble_layout import get_mask_profile, smart_bubble_layout
+    mask = np.zeros((100, 200), dtype=np.uint8)
+    mask[20:80, 40:160] = 1
+
+    # Target outside the bubble mask (e.g. at (10, 10))
+    # Constraint: center strictly anchors to target_center without clearance/blend
+    target = (10.0, 10.0)
+    center, _ = get_mask_profile(mask, target_center=target)
+    assert center is not None
+    cx, cy = center
+    assert (cx, cy) == (10.0, 10.0)
+
+    # When running layout, axis = 10.0 is outside [40, 160], so configuration is invalid
+    best_cand, _ = smart_bubble_layout(
+        text="Проверка длинного текста",
+        interior_mask=mask,
+        measure_fn=lambda t, s: len(t) * 10.0,
+        get_line_height_fn=lambda s, sp: 20.0,
+        target_center=target,
+    )
+    # Target outside mask cannot fit
+    assert best_cand is None or not best_cand.fits
+
+
+def test_wrap_and_layout_block_anchored_to_bubble_xyxy(app):
+    from modules.utils.textblock import TextBlock
+    from modules.rendering.render import wrap_and_layout_block
+
+    # Create oval mask
+    img_rgb = np.zeros((300, 300, 3), dtype=np.uint8)
+    # Bubble bbox: [50, 40, 250, 240] -> center = (150.0, 140.0)
+    b_xyxy = [50, 40, 250, 240]
+    t_xyxy = [80, 80, 220, 200]
+
+    blk = TextBlock(
+        text_bbox=t_xyxy,
+        bubble_bbox=b_xyxy,
+        text_class="text_bubble",
+        translation="Текст внутри пузыря речи",
+        font_size=16,
+    )
+
+    res = wrap_and_layout_block(
+        blk=blk,
+        blk_list=[blk],
+        image_rgb=img_rgb,
+        image_path="",
+        font_family="Arial",
+        line_spacing=1.1,
+        outline_width=0.0,
+        bold=False,
+        italic=False,
+        underline=False,
+        alignment=QtCore.Qt.AlignmentFlag.AlignCenter,
+        direction=QtCore.Qt.LayoutDirection.LeftToRight,
+        max_font_size=20,
+        min_font_size=8,
+        target_lang_code="ru",
+        smart_bubble_layout_enabled=True,
+    )
+    # res[4] is (pos_x, pos_y, item_width, total_h)
+    box = res[4]
+    rendered_cx = box[0] + box[2] / 2.0
+    rendered_cy = box[1] + box[3] / 2.0
+    expected_cx = (b_xyxy[0] + b_xyxy[2]) / 2.0
+    expected_cy = (b_xyxy[1] + b_xyxy[3]) / 2.0
+
+    assert abs(rendered_cx - expected_cx) < 0.5
+    assert abs(rendered_cy - expected_cy) < 0.5
+
+
+def test_shared_center_axis_symmetric_bounds():
+    from modules.rendering.smart_bubble_layout import smart_bubble_layout
+    # Asymmetric mask: left is at x=30, right is at x=190, H=100
+    # Axis cx = 100 -> min(100 - 30, 190 - 100) = min(70, 90) = 70 -> w = 140
+    mask = np.zeros((100, 220), dtype=np.uint8)
+    mask[15:85, 30:190] = 1
+
+    best_cand, _ = smart_bubble_layout(
+        text="Слово слово слово",
+        interior_mask=mask,
+        measure_fn=lambda t, s: len(t) * 8.0,
+        get_line_height_fn=lambda s, sp: 20.0,
+        target_center=(100.0, 50.0),
+        init_font_size=16.0,
+    )
+    assert best_cand is not None
+    assert best_cand.fits
+    assert best_cand.center_x == 100.0
+    for info in best_cand.lines_info:
+        assert info["width"] <= info["avail_width"]
+
+
 
 
 

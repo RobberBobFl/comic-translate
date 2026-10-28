@@ -200,4 +200,43 @@ def test_repaint_transplant_frame_preservation_and_interior_wipe():
     assert np.all(rep[45:55, 45:55] == (255, 255, 255))
 
 
+def test_split_merged_neck_separation():
+    import cv2
+    import numpy as np
+
+    # Synthetic conjoined peanut: two overlapping circles
+    merged = np.zeros((200, 300), dtype=np.uint8)
+    cv2.circle(merged, (100, 100), 50, 255, -1)
+    cv2.circle(merged, (200, 100), 50, 255, -1)
+    gray = np.full((200, 300), 255, dtype=np.uint8)
+
+    sel = (75, 75, 125, 125)
+    others = [(175, 75, 225, 125)]
+
+    keep, cut, reason = br.split_merged(merged, gray, sel, others, return_reason=True)
+    assert reason.startswith("success")
+    assert cut is not None
+    assert keep is not None
+
+    # Kept mask must contain sel text box
+    assert br.containment(keep, sel) > 0.8
+    # And must NOT leak into other text box
+    assert br.containment(keep, others[0]) == 0.0
+
+
+def test_expand_mask_barrier_clamping():
+    import cv2
+    import numpy as np
+
+    mask = np.zeros((100, 100), dtype=np.uint8)
+    cv2.circle(mask, (50, 50), 25, 255, -1)
+
+    barrier = np.zeros((100, 100), dtype=np.uint8)
+    barrier[:, 70:] = 1
+
+    expanded = br.expand_mask(mask, 10, barrier_mask=barrier)
+    assert np.count_nonzero(expanded[:, 70:]) == 0
+
+
+
 

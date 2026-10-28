@@ -127,6 +127,7 @@ def render_fixture_page(fixture_dir: str, rgb: np.ndarray, blocks_data: list, is
             opt = item.document().defaultTextOption()
             opt.setWrapMode(QTextOption.WrapMode.NoWrap)
             item.document().setDefaultTextOption(opt)
+            item.document().setDocumentMargin(0.0)
         item.update()
         renderer.scene.addItem(item)
 
