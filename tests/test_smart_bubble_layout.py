@@ -1,4 +1,6 @@
 """Unit tests for modules/rendering/smart_bubble_layout.py without Qt dependencies."""
+import os
+
 import cv2
 import numpy as np
 from PySide6 import QtCore
@@ -103,6 +105,85 @@ def test_hyphen_tier_is_recorded():
     hyphen_infos = [i for i in infos if i.get("has_hyphen")]
     assert hyphen_infos
     assert all(i["hyphen_tier"] == 1 for i in hyphen_infos)
+
+
+def _shoulder_mask():
+    """Ellipse body with a narrow tail above it (like a speech-bubble tail).
+
+    The tail makes the full-line-box bands of the first lines land on the
+    shoulder, which is exactly the case Step H is meant to rescue.
+    """
+    rw, rh, cy_body = 120, 67, 160
+    mask = np.zeros((240, 2 * rw), dtype=np.uint8)
+    cv2.ellipse(mask, (rw, cy_body), (rw - 1, rh - 1), 0, 0, 360, 255, -1)
+    mask[0:94, rw - 7:rw + 7] = 255
+    return mask, (rw, cy_body)
+
+
+def _run_smart(mask, center, text, enable_ink_strip, get_step=None):
+    return smart_bubble_layout(
+        text=text,
+        interior_mask=mask,
+        measure_fn=lambda t, f: len(t) * f * 0.6,
+        get_line_height_fn=lambda f, ls: 30.0,   # inflated line box, as before the fix
+        get_cap_height_fn=lambda f: f * 0.9,
+        init_font_size=16,
+        min_font_size=16,
+        is_fixed_font=True,
+        is_russian=True,
+        init_line_spacing=1.0,
+        target_center=center,
+        optical_vertical_center=True,
+        get_line_step_fn=get_step,
+        enable_ink_strip_fallback=enable_ink_strip,
+    )
+
+
+def test_ink_strip_fallback_rescues_shoulder_layout():
+    mask, center = _shoulder_mask()
+    text = "А я могу представить сколько бед он способен натворить и еще пару слов для длины"
+
+    best_off, _ = _run_smart(mask, center, text, enable_ink_strip=False)
+    assert best_off is not None
+    assert not best_off.fits
+    assert best_off.not_fitting
+    assert "no candidate fits" in best_off.failure_reason
+
+    best_on, _ = _run_smart(mask, center, text, enable_ink_strip=True,
+                            get_step=lambda f, ls: 20.0)
+    assert best_on is not None
+    assert best_on.fits
+    assert not best_on.not_fitting
+    assert best_on.step_name.startswith("Step H")
+    assert best_on.n_lines == 5
+
+    # Env flag mirrors the explicit argument.
+    os.environ["CT_SMART_INK_STRIP_AVAIL"] = "0"
+    try:
+        best_env, _ = _run_smart(mask, center, text, enable_ink_strip=None,
+                                 get_step=lambda f, ls: 20.0)
+        assert best_env.not_fitting
+    finally:
+        os.environ.pop("CT_SMART_INK_STRIP_AVAIL", None)
+
+
+def test_ink_strip_span_semantics():
+    from modules.rendering.smart_bubble_layout import _ink_strip_span
+
+    # Narrow shoulders at the band edges, wide middle.
+    rows = {10: (40, 60), 11: (20, 80), 12: (10, 90), 13: (20, 80), 14: (40, 60)}
+    strict_w, strict_b = _ink_strip_span(rows, 10, 15, cx=50)
+    union_w, _ = _ink_strip_span(rows, 10, 15, cx=50, union=True)
+    trimmed_w, _ = _ink_strip_span(rows, 10, 15, cx=50, trim_top=1, trim_bottom=1)
+    assert strict_w == 2 * min(50 - 40, 60 - 50)      # narrowest rows
+    assert union_w == 2 * min(50 - 10, 90 - 50)       # bbox of the strip
+    assert trimmed_w == 2 * min(50 - 20, 80 - 50)     # shoulders dropped
+    assert strict_b == (40.0, 60.0)
+
+    # Axis outside the mask: no availability.
+    assert _ink_strip_span(rows, 10, 15, cx=200) == (0.0, (0.0, 0.0))
+    # Missing rows: no availability.
+    assert _ink_strip_span(rows, 9, 15, cx=50) == (0.0, (0.0, 0.0))
 
 
 def test_prepare_tokens_with_glue():

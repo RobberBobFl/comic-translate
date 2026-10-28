@@ -737,6 +737,148 @@ def wrap_and_layout_block(
         if best_cand is None:
             return _run_legacy()
 
+        # Fix 4.5: when the smart ladder left the strict fitting path (Step H
+        # ink-strip fallback or not_fitting), verify candidates by the real Qt
+        # ink against the mask and keep the least-escaping one. A fallback is
+        # never accepted if a strict fallback would put less ink outside.
+        verify_fallback = bool(
+            getattr(best_cand, "not_fitting", False)
+            or getattr(best_cand, "step_name", "").startswith("Step H")
+        )
+        if verify_fallback and cropped_mask is not None:
+            verify_pool = [best_cand]
+            for c in top_candidates:
+                if c is best_cand or c in verify_pool:
+                    continue
+                if getattr(c, "step_name", "").startswith("Step H"):
+                    verify_pool.append(c)
+            strict_fallback = next(
+                (c for c in top_candidates
+                 if not getattr(c, "step_name", "").startswith("Step H")),
+                None,
+            )
+            if strict_fallback is not None and strict_fallback not in verify_pool:
+                verify_pool.append(strict_fallback)
+
+            effective_family_v = font_family.strip() if isinstance(font_family, str) and font_family.strip() else QApplication.font().family()
+
+            def _cand_ink_escape(cand):
+                clean = [l.rstrip() for l in cand.lines]
+                if not clean:
+                    return (1.0, 0, 0, 0, 0)
+                widths = [measure_fn(l, cand.font_size) for l in clean]
+                item_w = max(widths) + 4.0
+                if (not is_shared and getattr(blk, "bubble_xyxy", None) is not None
+                        and bubble_center_mode == "bbox"):
+                    bx1v, by1v, bx2v, by2v = [float(v) for v in blk.bubble_xyxy[:4]]
+                    tcx, tcy = (bx1v + bx2v) / 2.0, (by1v + by2v) / 2.0
+                else:
+                    tcx, tcy = ox + cand.center_x, oy + cand.center_y
+                fobj = QFont(effective_family_v, cand.font_size)
+                fobj.setBold(bold)
+                fobj.setItalic(italic)
+                fobj.setUnderline(underline)
+                fmc = QFontMetricsF(fobj)
+                if optical_vertical_center:
+                    step_v = math.ceil(fmc.lineSpacing() * cand.line_spacing)
+                    py = tcy - fmc.ascent() + fmc.capHeight() / 2.0 - ((len(clean) - 1) * step_v) / 2.0
+                else:
+                    real_lh_v = math.ceil(fmc.lineSpacing() * cand.line_spacing)
+                    py = tcy - (len(clean) * real_lh_v) / 2.0
+                px = tcx - item_w / 2.0
+
+                from app.ui.canvas.text_item import TextBlockItem
+                from PySide6.QtWidgets import QGraphicsScene
+                from PySide6.QtGui import QImage, QPainter, QColor, QTextOption
+                from PySide6.QtCore import QPointF
+                pad_v = 40
+                hc, wc = cropped_mask.shape[:2]
+                wv, hv = wc + 2 * pad_v, hc + 2 * pad_v
+                scene_v = QGraphicsScene(0, 0, wv, hv)
+                text_v = "\n".join(clean)
+                ti_v = TextBlockItem(
+                    text=text_v,
+                    font_family=font_family,
+                    font_size=cand.font_size,
+                    render_color=QColor("#000000"),
+                    alignment=alignment,
+                    line_spacing=cand.line_spacing,
+                    outline_color=QColor("#FFFFFF") if outline_width > 0 else None,
+                    outline_width=outline_width,
+                    bold=bold,
+                    italic=italic,
+                    underline=underline,
+                    direction=direction,
+                )
+                ti_v.document().setDocumentMargin(0.0)
+                opt_v = ti_v.document().defaultTextOption()
+                opt_v.setWrapMode(QTextOption.WrapMode.NoWrap)
+                ti_v.document().setDefaultTextOption(opt_v)
+                ti_v.set_plain_text(text_v)
+                ti_v.setTextWidth(item_w)
+                ti_v.setPos(QPointF(px - ox + pad_v, py - oy + pad_v))
+                scene_v.addItem(ti_v)
+                qiv = QImage(wv, hv, QImage.Format.Format_ARGB32_Premultiplied)
+                qiv.fill(Qt.GlobalColor.transparent)
+                qpv = QPainter(qiv)
+                qpv.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                scene_v.render(qpv)
+                qpv.end()
+                arrv = np.frombuffer(qiv.bits(), np.uint8).reshape((hv, wv, 4))
+                alpha_v = arrv[:, :, 3] > 25
+                if not alpha_v.any():
+                    return (1.0, 0, 0, 0, 0)
+                mask_v = np.zeros((hv, wv), dtype=bool)
+                mask_v[pad_v:pad_v + hc, pad_v:pad_v + wc] = cropped_mask > 0
+                ys_v, xs_v = np.where(alpha_v)
+                outside_v = ~mask_v[ys_v, xs_v]
+                frac = float(outside_v.sum()) / float(len(xs_v))
+                # Directional depths against the contour, not the bbox: for an
+                # escaping pixel compare against the mask span on its own row
+                # (horizontal) or column (vertical).
+                row_has = mask_v.any(axis=1)
+                col_has = mask_v.any(axis=0)
+                mx1 = np.where(row_has, mask_v.argmax(axis=1), -1)
+                mx2 = np.where(row_has, wv - 1 - np.fliplr(mask_v).argmax(axis=1), -1)
+                my1 = np.where(col_has, mask_v.argmax(axis=0), -1)
+                my2 = np.where(col_has, hv - 1 - np.flipud(mask_v).argmax(axis=0), -1)
+                ox_v, oy_v = xs_v[outside_v], ys_v[outside_v]
+                left = right = top = bottom = 0
+                if len(ox_v):
+                    l_valid = (mx1[oy_v] >= 0) & (ox_v < mx1[oy_v])
+                    r_valid = (mx2[oy_v] >= 0) & (ox_v > mx2[oy_v])
+                    t_valid = (my1[ox_v] >= 0) & (oy_v < my1[ox_v])
+                    b_valid = (my2[ox_v] >= 0) & (oy_v > my2[ox_v])
+                    if l_valid.any():
+                        left = int((mx1[oy_v][l_valid] - ox_v[l_valid]).max())
+                    if r_valid.any():
+                        right = int((ox_v[r_valid] - mx2[oy_v][r_valid]).max())
+                    if t_valid.any():
+                        top = int((my1[ox_v][t_valid] - oy_v[t_valid]).max())
+                    if b_valid.any():
+                        bottom = int((oy_v[b_valid] - my2[ox_v][b_valid]).max())
+                return (frac, left, right, top, bottom)
+
+            scored = [(_cand_ink_escape(c), c) for c in verify_pool]
+            scored.sort(key=lambda t: (t[0][0], max(t[0][1:]), t[1].total_score))
+            best_esc, verified = scored[0]
+            best_cand = verified
+            if best_esc[0] > 5e-4 or max(best_esc[1:]) > 1:
+                best_cand.not_fitting = True
+                best_cand.failure_reason = (
+                    f"real ink escapes after {len(scored)} candidates: "
+                    f"outside={best_esc[0]:.4f} "
+                    f"L{best_esc[1]}/R{best_esc[2]}/T{best_esc[3]}/B{best_esc[4]}px"
+                )
+            else:
+                best_cand.not_fitting = False
+                best_cand.failure_reason = ""
+            blk._ink_verify = {
+                "candidates": len(scored),
+                "outside": round(best_esc[0], 4),
+                "depths": list(best_esc[1:]),
+            }
+
         rendered_text = best_cand.to_rendered_text()
         chosen_font_size = best_cand.font_size
         chosen_line_spacing = best_cand.line_spacing
