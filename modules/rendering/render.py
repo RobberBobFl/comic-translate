@@ -745,6 +745,9 @@ def wrap_and_layout_block(
             getattr(best_cand, "not_fitting", False)
             or getattr(best_cand, "step_name", "").startswith("Step H")
         )
+        verify_env = os.environ.get("CT_SMART_INK_VERIFY")
+        if verify_env is not None and verify_env.strip() in ("0", "false", "False"):
+            verify_fallback = False
         if verify_fallback and cropped_mask is not None:
             verify_pool = [best_cand]
             for c in top_candidates:
