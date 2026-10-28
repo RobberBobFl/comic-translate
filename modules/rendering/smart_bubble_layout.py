@@ -242,15 +242,32 @@ def compute_line_bounds(
 # -----------------------------------------------------------------------------
 # 3. Russian Hyphenation & Word Splitting Rules
 # -----------------------------------------------------------------------------
-def get_syllable_hyphenations(word: str) -> list[tuple[str, str]]:
+def _glued_hyphens_enabled() -> bool:
+    return os.environ.get("CT_SMART_GLUED_HYPHENS", "1").strip() not in ("0", "false", "False", "")
+
+
+def get_syllable_hyphenations(word: str, tier: int = 0) -> list[tuple[str, str]]:
     """Return valid (prefix, suffix) hyphenation splits for a Russian word.
-    
-    Rules enforced:
-    - Minimum 2 letters before and after.
-    - Do not detach й, ь, ъ from preceding letter (suffix cannot start with й, ь, ъ).
-    - Words with hyphens (e.g. кто-то) split ONLY by the existing hyphen.
-    - Abbreviations (e.g. СССР), numbers, URLs are NOT split.
+
+    ``tier`` relaxes the typographic rules stepwise:
+      0 (strict): at least 2 letters before and after (default).
+      1: at least 2 letters before, 1 after.
+      2: at least 1 letter before and after.
+
+    Tokens produced by RU glue (e.g. "и отполировать") contain a space. Only
+    the last sub-word is hyphenated; the glue words stay on the same line, so
+    a preposition still cannot end a line.
     """
+    if " " in word.strip():
+        if not _glued_hyphens_enabled():
+            return []
+        lead, last = word.rsplit(" ", 1)
+        return [(f"{lead} {pref}", suff)
+                for pref, suff in _hyphenate_single_word(last, tier)]
+    return _hyphenate_single_word(word, tier)
+
+
+def _hyphenate_single_word(word: str, tier: int = 0) -> list[tuple[str, str]]:
     # Clean trailing punctuation for syllable inspection
     m = re.match(r"^([^\w]*)([\w-]+)([^\w]*)$", word, re.UNICODE)
     if not m:
@@ -287,13 +304,15 @@ def get_syllable_hyphenations(word: str) -> list[tuple[str, str]]:
 
     splits = []
     forbidden_suffix_start = {"й", "ь", "ъ", "Й", "Ь", "Ъ"}
+    min_pref = 1 if tier >= 2 else 2
+    min_suff = 1 if tier >= 1 else 2
 
     for i in range(1, len(syllables)):
         pref = "".join(syllables[:i])
         suff = "".join(syllables[i:])
 
-        # Rule: min 2 letters before and after
-        if len(pref) < 2 or len(suff) < 2:
+        # Rule: minimum letters before and after (relaxed by tier)
+        if len(pref) < min_pref or len(suff) < min_suff:
             continue
 
         # Rule: do not detach й, ь, ъ (suffix cannot start with them)
@@ -398,6 +417,7 @@ def solve_dp_layout(
     allow_hyphenation: bool = False,
     is_russian: bool = False,
     forced_breaks: Optional[set[int]] = None,
+    hyphen_tier: int = 0,
 ) -> Optional[Tuple[list[str], list[dict], float]]:
     """Solve line layout using Dynamic Programming.
     
@@ -425,7 +445,7 @@ def solve_dp_layout(
     hyphen_options: Dict[str, list[tuple[str, str]]] = {}
     if allow_hyphenation and is_russian:
         for t in tokens:
-            hyphen_options[t] = get_syllable_hyphenations(t)
+            hyphen_options[t] = get_syllable_hyphenations(t, tier=hyphen_tier)
 
     # State: (line_idx, token_idx, pending_prefix)
     # To keep DP tractable and fast:
@@ -521,6 +541,7 @@ def solve_dp_layout(
                             "avail_width": avail_w,
                             "slack": cand_slack,
                             "has_hyphen": True,
+                            "hyphen_tier": hyphen_tier,
                         }
                         cand_key = (curr_t + 1, suff)
                         if cand_key not in next_states or total_cand_cost < next_states[cand_key][0]:

@@ -63,6 +63,48 @@ def test_russian_hyphenation_rules():
     assert get_syllable_hyphenations("https://test.com") == []
 
 
+def test_glued_phrase_hyphenation():
+    # Glue tokens keep the preposition on the line; only the last sub-word
+    # may be split, so the preposition never ends a line.
+    splits = get_syllable_hyphenations("и отполировать")
+    assert ("и отпо-", "лировать") in splits
+    for pref, suff in splits:
+        assert pref.startswith("и ")
+        assert not pref.endswith("и ")
+
+    splits = get_syllable_hyphenations("до блеска,")
+    assert splits and all(pref.startswith("до ") and suff.endswith(",")
+                          for pref, suff in splits)
+
+    # Opt-out flag disables splits inside glued phrases only
+    import os
+    os.environ["CT_SMART_GLUED_HYPHENS"] = "0"
+    try:
+        assert get_syllable_hyphenations("и отполировать") == []
+        assert get_syllable_hyphenations("отполировать") != []
+    finally:
+        os.environ.pop("CT_SMART_GLUED_HYPHENS", None)
+
+
+def test_hyphen_tier_is_recorded():
+    from modules.rendering.smart_bubble_layout import solve_dp_layout
+
+    tokens = prepare_tokens_with_glue("и отполировать до блеска", is_russian=True)
+    result = solve_dp_layout(
+        tokens,
+        [80.0, 200.0],
+        lambda t: len(t) * 10.0,
+        allow_hyphenation=True,
+        is_russian=True,
+        hyphen_tier=1,
+    )
+    assert result is not None
+    _, infos, _ = result
+    hyphen_infos = [i for i in infos if i.get("has_hyphen")]
+    assert hyphen_infos
+    assert all(i["hyphen_tier"] == 1 for i in hyphen_infos)
+
+
 def test_prepare_tokens_with_glue():
     text = "Он пошел в магазин и купил сыр — это вкусно!"
     tokens = prepare_tokens_with_glue(text, is_russian=True)
