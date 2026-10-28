@@ -539,6 +539,25 @@ def make_qt_text_measurer(font_family: str, bold: bool, italic: bool, underline:
     return measure, get_line_height
 
 
+def make_qt_line_step_fn(font_family: str, bold: bool, italic: bool, underline: bool):
+    """Return fn(font_sz, line_spacing) -> real integer line step in px.
+
+    The drawn line step is ceil(lineSpacing * line_spacing); the outline is
+    drawn around glyphs and must not inflate the distance between baselines.
+    """
+    from PySide6.QtGui import QFontMetricsF
+
+    def get_line_step(font_sz: float, line_spacing: float) -> float:
+        effective_family = font_family.strip() if isinstance(font_family, str) and font_family.strip() else QApplication.font().family()
+        font = QFont(effective_family, font_sz)
+        font.setBold(bold)
+        font.setItalic(italic)
+        font.setUnderline(underline)
+        return float(math.ceil(QFontMetricsF(font).lineSpacing() * line_spacing))
+
+    return get_line_step
+
+
 def wrap_and_layout_block(
     blk: TextBlock,
     blk_list: List[TextBlock],
@@ -680,6 +699,7 @@ def wrap_and_layout_block(
             word_spacing=word_spacing,
             return_cap_height=True,
         )
+        get_line_step_fn = make_qt_line_step_fn(font_family, bold, italic, underline)
 
         target_center = None
         if is_shared:
@@ -697,7 +717,7 @@ def wrap_and_layout_block(
             bx1, by1, bx2, by2 = [float(v) for v in blk.bubble_xyxy[:4]]
             target_center = ((bx1 + bx2) / 2.0 - ox, (by1 + by2) / 2.0 - oy)
 
-        best_cand, _ = smart_bubble_layout(
+        best_cand, top_candidates = smart_bubble_layout(
             text=prepared_text,
             interior_mask=cropped_mask,
             measure_fn=measure_fn,
@@ -711,6 +731,7 @@ def wrap_and_layout_block(
             target_center=target_center,
             optical_vertical_center=optical_vertical_center,
             bubble_center_mode=bubble_center_mode,
+            get_line_step_fn=get_line_step_fn,
         )
 
         if best_cand is None:
@@ -833,7 +854,32 @@ def wrap_and_layout_block(
             "v_margin": 0.0,
             "font_size": chosen_font_size,
             "line_spacing": chosen_line_spacing,
+            "step_name": getattr(best_cand, "step_name", ""),
+            "not_fitting": bool(getattr(best_cand, "not_fitting", False)),
+            "failure_reason": getattr(best_cand, "failure_reason", ""),
+            "line_avail": [round(float(i.get("avail_width", 0.0)), 1) for i in best_cand.lines_info],
         }
+        if getattr(best_cand, "not_fitting", False):
+            logger.warning(
+                "smart layout not fitting: page=%s block=%s bubble=%s mask=%sx%s "
+                "font=%.1f lines=%d avail=%s text=%r reason=%s",
+                image_path, tuple(int(v) for v in blk.xyxy),
+                tuple(int(v) for v in blk.bubble_xyxy),
+                cropped_mask.shape[1], cropped_mask.shape[0],
+                chosen_font_size, len(clean_lines),
+                blk._render_layout_info["line_avail"],
+                rendered_text.replace("\n", " / "),
+                blk._render_layout_info["failure_reason"],
+            )
+        elif getattr(best_cand, "step_name", "").startswith("Step H"):
+            logger.info(
+                "smart layout fallback accepted: page=%s block=%s step=%s font=%.1f lines=%d "
+                "avail=%s text=%r",
+                image_path, tuple(int(v) for v in blk.xyxy),
+                best_cand.step_name, chosen_font_size, len(clean_lines),
+                blk._render_layout_info["line_avail"],
+                rendered_text.replace("\n", " / "),
+            )
         return (
             rendered_text,
             chosen_font_size,

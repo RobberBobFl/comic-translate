@@ -8,11 +8,14 @@ from __future__ import annotations
 import math
 import os
 import re
+import logging
 from dataclasses import dataclass, field
 from typing import Callable, Tuple, Dict, Optional, Any
 
 import cv2
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 # Try importing pyphen for Russian syllable hyphenation
 try:
@@ -66,6 +69,8 @@ class LayoutCandidate:
     center_y: float
     lines_info: list[dict] = field(default_factory=list)
     step_name: str = ""
+    not_fitting: bool = False
+    failure_reason: str = ""
 
     def to_rendered_text(self) -> str:
         return "\n".join([line.rstrip() for line in self.lines])
@@ -673,6 +678,54 @@ def evaluate_candidate(
     )
 
 
+def _ink_strip_span(
+    row_intervals: Dict[int, Tuple[int, int]],
+    y_top: float,
+    y_bottom: float,
+    cx: float,
+    trim_top: int = 0,
+    trim_bottom: int = 0,
+    union: bool = False,
+) -> Tuple[float, Tuple[float, float]]:
+    """Symmetric line width available on the ink strip of a single line.
+
+    The cap strip of a line reaches into the bubble shoulders, where the mask
+    is narrower than where the glyphs actually live. ``trim_top``/``trim_bottom``
+    drop the rows of the shoulder; ``union`` uses the bbox of the strip instead
+    of the strict intersection. Returns (width, (x_left, x_right)) or (0, (0, 0)).
+    """
+    ys = list(range(int(math.floor(y_top)), int(math.ceil(y_bottom))))
+    if trim_top:
+        ys = ys[trim_top:]
+    if trim_bottom:
+        ys = ys[:-trim_bottom] if trim_bottom < len(ys) else []
+    if not ys:
+        return 0.0, (0.0, 0.0)
+
+    x_left, x_right = -float("inf"), float("inf")
+    lefts: list[int] = []
+    rights: list[int] = []
+    for y in ys:
+        interval = row_intervals.get(y)
+        if interval is None:
+            return 0.0, (0.0, 0.0)
+        lefts.append(interval[0])
+        rights.append(interval[1])
+        x_left = max(x_left, interval[0])
+        x_right = min(x_right, interval[1])
+
+    if union:
+        x_left, x_right = float(min(lefts)), float(max(rights))
+
+    if x_right <= x_left or cx <= x_left or cx >= x_right:
+        return 0.0, (0.0, 0.0)
+
+    w = 2.0 * min(cx - x_left, x_right - cx)
+    if w <= 0.0:
+        return 0.0, (0.0, 0.0)
+    return w, (cx - w / 2.0, cx + w / 2.0)
+
+
 def smart_bubble_layout(
     text: str,
     interior_mask: np.ndarray,
@@ -689,6 +742,8 @@ def smart_bubble_layout(
     optical_vertical_center: bool = False,
     bubble_center_mode: str = "bbox",
     enable_vertical_search: bool = False,
+    get_line_step_fn: Optional[Callable[[float, float], float]] = None,
+    enable_ink_strip_fallback: Optional[bool] = None,
 ) -> Tuple[Optional[LayoutCandidate], list[LayoutCandidate]]:
     """Main entry point for smart bubble layout (pure logic).
     
@@ -936,11 +991,120 @@ def smart_bubble_layout(
     if best_candidate is None:
         best_candidate = _eval_steps(emergency_steps)
 
-    # 3. Fallback to candidate with minimal overflow
+    # 2b. Step H: rebuild availability from the real ink strips of each line.
+    # Only runs when every strict candidate failed, so fitting blocks keep the
+    # exact layout they had before. The strict line-box intersection over the
+    # full cap strip reaches into the bubble shoulders; the ink strip trims the
+    # shoulder rows on the first/last line and uses the strip bbox in between.
+    if best_candidate is None:
+        if enable_ink_strip_fallback is None:
+            env = os.environ.get("CT_SMART_INK_STRIP_AVAIL")
+            ink_strip_enabled = (env is None or env.strip() not in ("0", "false", "False"))
+        else:
+            ink_strip_enabled = bool(enable_ink_strip_fallback)
+
+        if ink_strip_enabled and is_russian:
+            pad = 1
+            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1))
+            eroded_h = cv2.erode((interior_mask > 0).astype(np.uint8), k)
+            center_h, rows_h = get_mask_profile(eroded_h, target_center=target_center)
+            if eroded_h.any() and center_h is not None:
+                cx_h, cy_h = center_h
+                font_sz = init_font_size
+                l_spacing = init_line_spacing
+                if get_line_step_fn is not None:
+                    step_h = float(get_line_step_fn(font_sz, l_spacing))
+                else:
+                    step_h = float(get_line_height_fn(font_sz, l_spacing))
+                cap_h = get_cap_height_fn(font_sz) if get_cap_height_fn is not None else font_sz * 0.9 + 2.8
+                measure_word_fn = lambda w: measure_fn(w, font_sz)
+                ys_h = np.where(eroded_h > 0)[0]
+                m_h = ys_h.max() - ys_h.min() if len(ys_h) > 0 else 0
+                max_n_h = max(1, int(max(0.0, m_h - cap_h) // max(1.0, step_h)) + 1)
+                min_n_h = max(1, len(forced_breaks) + 1)
+
+                fitting_h: list[LayoutCandidate] = []
+                for n in range(min_n_h, max_n_h + 1):
+                    total_h = cap_h + (n - 1) * step_h
+                    y0 = cy_h - total_h / 2.0
+                    widths: list[float] = []
+                    bounds: list[Tuple[float, float]] = []
+                    geom_ok = True
+                    for i in range(n):
+                        y_top = y0 + i * step_h
+                        y_bottom = y_top + cap_h
+                        if i == 0:
+                            w, b = _ink_strip_span(rows_h, y_top, y_bottom, cx_h,
+                                                   trim_top=3, union=False)
+                        elif i == n - 1:
+                            w, b = _ink_strip_span(rows_h, y_top, y_bottom, cx_h,
+                                                   trim_bottom=1, union=False)
+                        else:
+                            w, b = _ink_strip_span(rows_h, y_top, y_bottom, cx_h,
+                                                   union=True)
+                        if w <= 0.0:
+                            geom_ok = False
+                            break
+                        widths.append(w)
+                        bounds.append(b)
+                    if not geom_ok:
+                        continue
+
+                    for tier in (0, 1, 2):
+                        res = solve_dp_layout(
+                            tokens=tokens,
+                            line_avail_widths=widths,
+                            measure_fn=measure_word_fn,
+                            allow_hyphenation=True,
+                            is_russian=is_russian,
+                            forced_breaks=forced_breaks,
+                            hyphen_tier=tier,
+                        )
+                        if res is None:
+                            continue
+                        lines, infos, _ = res
+                        cand = evaluate_candidate(
+                            lines=lines,
+                            lines_info=infos,
+                            line_bounds=bounds,
+                            eroded_mask=eroded_h,
+                            cx=cx_h,
+                            cy=cy_h,
+                            font_size=font_sz,
+                            line_spacing=l_spacing,
+                            margin=pad,
+                            step_name=f"Step H (ink strip, n={n}, tier {tier})",
+                            mask_w=mask_w,
+                            mask_h=mask_h,
+                            lh=step_h,
+                        )
+                        if cand.fits:
+                            fitting_h.append(cand)
+                            candidates.append(cand)
+
+                if fitting_h:
+                    fitting_h.sort(key=lambda c: c.total_score)
+                    best_candidate = fitting_h[0]
+
+    # 3. Fallback to candidate with minimal overflow. If nothing fits even after
+    # Step H, keep the least-overflowing candidate but mark it as not fitting;
+    # the font size and spacing are never changed automatically beyond the
+    # fixed-font ladder above.
     if candidates:
         candidates.sort(key=lambda c: (c.ink_outside_ratio, c.total_score))
         if best_candidate is None:
             best_candidate = candidates[0]
+            best_candidate.not_fitting = True
+            best_candidate.failure_reason = (
+                f"no candidate fits; tried {len(candidates)} candidates, "
+                f"best overflow {best_candidate.ink_outside_ratio:.4f} "
+                f"at {best_candidate.step_name}"
+            )
+            logger.warning(
+                "smart layout not fitting: %s (mask %.0fx%.0f, font %.1f, lines %d)",
+                best_candidate.failure_reason, mask_w, mask_h,
+                best_candidate.font_size, best_candidate.n_lines,
+            )
 
     top_candidates = candidates[:top_k]
     return best_candidate, top_candidates
