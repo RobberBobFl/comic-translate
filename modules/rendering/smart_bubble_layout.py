@@ -68,7 +68,7 @@ class LayoutCandidate:
     step_name: str = ""
 
     def to_rendered_text(self) -> str:
-        return "\n".join(self.lines)
+        return "\n".join([line.rstrip() for line in self.lines])
 
 
 # -----------------------------------------------------------------------------
@@ -632,8 +632,9 @@ def evaluate_candidate(
         + line_count_cost
     )
 
+    cleaned_lines = [l.rstrip() for l in lines]
     return LayoutCandidate(
-        lines=lines,
+        lines=cleaned_lines,
         font_size=font_size,
         line_spacing=line_spacing,
         margin=margin,

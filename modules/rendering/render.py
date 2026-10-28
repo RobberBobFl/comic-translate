@@ -660,9 +660,13 @@ def wrap_and_layout_block(
         if cropped_mask is None or not cropped_mask.any():
             return _run_legacy()
 
-        optical_vertical_center = bool(
-            optical_vertical_center or os.environ.get("CT_OPTICAL_VERTICAL_CENTER") == "1"
-        )
+        # Fix 4.4: In smart-path, optical_vertical_center is enabled by default
+        # unless CT_OPTICAL_VERTICAL_CENTER is explicitly set to "0"
+        ct_opt_env = os.environ.get("CT_OPTICAL_VERTICAL_CENTER")
+        if ct_opt_env is not None:
+            optical_vertical_center = (ct_opt_env == "1")
+        else:
+            optical_vertical_center = True
         bubble_center_mode = os.environ.get("CT_BUBBLE_CENTER_MODE", bubble_center_mode)
 
         is_russian = bool(target_lang_code and target_lang_code.lower().startswith("ru"))
@@ -716,16 +720,27 @@ def wrap_and_layout_block(
         chosen_font_size = best_cand.font_size
         chosen_line_spacing = best_cand.line_spacing
 
-        line_widths = [measure_fn(line, chosen_font_size) for line in best_cand.lines]
+        # Fix 4.6: Clean trailing whitespace from lines before measuring width
+        clean_lines = [l.rstrip() for l in best_cand.lines]
+        line_widths = [measure_fn(l, chosen_font_size) for l in clean_lines]
         max_line_w = max(line_widths) if line_widths else bw
         lh = get_lh_fn(chosen_font_size, chosen_line_spacing)
-        total_h = len(best_cand.lines) * lh
+        total_h = len(clean_lines) * lh
 
         cx_full = ox + best_cand.center_x
         cy_full = oy + best_cand.center_y
 
+        # Target center anchoring: strictly to bubble_xyxy if not shared
+        if not is_shared and getattr(blk, "bubble_xyxy", None) is not None and bubble_center_mode == "bbox":
+            bx1, by1, bx2, by2 = [float(v) for v in blk.bubble_xyxy[:4]]
+            target_cx = (bx1 + bx2) / 2.0
+            target_cy = (by1 + by2) / 2.0
+        else:
+            target_cx = cx_full
+            target_cy = cy_full
+
         item_width = max_line_w + 4.0
-        pos_x = cx_full - item_width / 2.0
+        pos_x = target_cx - item_width / 2.0
 
         effective_family = font_family.strip() if isinstance(font_family, str) and font_family.strip() else QApplication.font().family()
         font_obj = QFont(effective_family, chosen_font_size)
@@ -734,26 +749,20 @@ def wrap_and_layout_block(
         font_obj.setUnderline(underline)
         fm = QFontMetricsF(font_obj)
 
-        if not is_shared and getattr(blk, "bubble_xyxy", None) is not None and bubble_center_mode == "bbox":
-            bx1, by1, bx2, by2 = [float(v) for v in blk.bubble_xyxy[:4]]
-            target_cy = (by1 + by2) / 2.0
-        else:
-            target_cy = cy_full
-
         if optical_vertical_center:
-            # Stage D.1: Optical vertical center
+            # Stage D.1 / Fix 4.4: Optical vertical center
             # Center of the block = midpoint between top cap-height of line 0
             # and baseline of last line, without empty descent and ascent.
             cap_h = fm.capHeight()
             ascent = fm.ascent()
             line_step = math.ceil(fm.lineSpacing() * chosen_line_spacing)
-            n_lines = len(best_cand.lines)
+            n_lines = len(clean_lines)
             pos_y = target_cy - ascent + cap_h / 2.0 - ((n_lines - 1) * line_step) / 2.0
             rend_h_box = cap_h + (n_lines - 1) * line_step
         else:
             # Fix 4.2: Use exact Qt integer line height when optical center is OFF
             real_lh = math.ceil(fm.lineSpacing() * chosen_line_spacing)
-            total_real_h = len(best_cand.lines) * real_lh
+            total_real_h = len(clean_lines) * real_lh
             pos_y = target_cy - total_real_h / 2.0
             rend_h_box = total_real_h
 
