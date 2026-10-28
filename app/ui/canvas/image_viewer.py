@@ -813,6 +813,18 @@ class ImageViewer(QGraphicsView):
             block_id=properties.block_id,
         )
         
+        # Smart Layout items are NoWrap with no document margin. Restore that
+        # before the text is set so the reloaded item lays out exactly like the
+        # live one; otherwise it re-wraps at the saved width and the text box
+        # drifts on every page switch. Old files have no flag and load as
+        # regular items, as before.
+        if getattr(properties, "smart_layout", False):
+            item._is_smart_layout = True
+            opt = item.document().defaultTextOption()
+            opt.setWrapMode(QtGui.QTextOption.WrapMode.NoWrap)
+            item.document().setDefaultTextOption(opt)
+            item.document().setDocumentMargin(0.0)
+
         # Apply width if specified
         if properties.width is not None:
             item.set_text(properties.text, properties.width)
