@@ -55,6 +55,16 @@ class ImageSaveRenderer:
                 direction=text_props.direction,
             )
 
+            if getattr(text_props, "smart_layout", False):
+                # Same state ImageViewer.add_text_item restores: a smart item is
+                # NoWrap with no document margin. Without it the saved image
+                # would re-wrap and sit 4 px lower than the canvas render.
+                text_item._is_smart_layout = True
+                opt = text_item.document().defaultTextOption()
+                opt.setWrapMode(QtGui.QTextOption.WrapMode.NoWrap)
+                text_item.document().setDefaultTextOption(opt)
+                text_item.document().setDocumentMargin(0.0)
+
             text_item.set_text(text_props.text, text_props.width)
             if text_props.direction:
                 text_item.set_direction(text_props.direction)
@@ -79,6 +89,9 @@ class ImageSaveRenderer:
             # Export must match the on-canvas render, arcs included.
             text_item.set_curvature(float(text_props.curvature or 0.0))
             text_item.selection_outlines = text_props.selection_outlines.copy()
+            # Grow the drawing area so the ink above the first line is not
+            # clipped by the scene render of the saved image.
+            text_item.refresh_smart_ink_pad()
             text_item.update()
 
             self.scene.addItem(text_item)
