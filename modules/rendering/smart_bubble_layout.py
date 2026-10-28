@@ -251,7 +251,7 @@ def _glued_hyphens_enabled() -> bool:
     return os.environ.get("CT_SMART_GLUED_HYPHENS", "1").strip() not in ("0", "false", "False", "")
 
 
-def get_syllable_hyphenations(word: str, tier: int = 0) -> list[tuple[str, str]]:
+def get_syllable_hyphenations(word: str, tier: int = 0, allow_glued: bool = True) -> list[tuple[str, str]]:
     """Return valid (prefix, suffix) hyphenation splits for a Russian word.
 
     ``tier`` relaxes the typographic rules stepwise:
@@ -261,10 +261,12 @@ def get_syllable_hyphenations(word: str, tier: int = 0) -> list[tuple[str, str]]
 
     Tokens produced by RU glue (e.g. "и отполировать") contain a space. Only
     the last sub-word is hyphenated; the glue words stay on the same line, so
-    a preposition still cannot end a line.
+    a preposition still cannot end a line. ``allow_glued`` lets strict ladder
+    steps keep their historical behaviour and reserves glued splits for the
+    fallback pass.
     """
     if " " in word.strip():
-        if not _glued_hyphens_enabled():
+        if not (allow_glued and _glued_hyphens_enabled()):
             return []
         lead, last = word.rsplit(" ", 1)
         return [(f"{lead} {pref}", suff)
@@ -423,6 +425,7 @@ def solve_dp_layout(
     is_russian: bool = False,
     forced_breaks: Optional[set[int]] = None,
     hyphen_tier: int = 0,
+    allow_glued_hyphens: bool = True,
 ) -> Optional[Tuple[list[str], list[dict], float]]:
     """Solve line layout using Dynamic Programming.
     
@@ -450,7 +453,8 @@ def solve_dp_layout(
     hyphen_options: Dict[str, list[tuple[str, str]]] = {}
     if allow_hyphenation and is_russian:
         for t in tokens:
-            hyphen_options[t] = get_syllable_hyphenations(t, tier=hyphen_tier)
+            hyphen_options[t] = get_syllable_hyphenations(
+                t, tier=hyphen_tier, allow_glued=allow_glued_hyphens)
 
     # State: (line_idx, token_idx, pending_prefix)
     # To keep DP tractable and fast:
@@ -954,6 +958,7 @@ def smart_bubble_layout(
                     allow_hyphenation=allow_hyphen,
                     is_russian=is_russian,
                     forced_breaks=forced_breaks,
+                    allow_glued_hyphens=False,
                 )
                 if res is None:
                     continue
@@ -1003,7 +1008,7 @@ def smart_bubble_layout(
         else:
             ink_strip_enabled = bool(enable_ink_strip_fallback)
 
-        if ink_strip_enabled and is_russian:
+        if ink_strip_enabled and is_russian and optical_vertical_center:
             pad = 1
             k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1))
             eroded_h = cv2.erode((interior_mask > 0).astype(np.uint8), k)
@@ -1059,6 +1064,7 @@ def smart_bubble_layout(
                             is_russian=is_russian,
                             forced_breaks=forced_breaks,
                             hyphen_tier=tier,
+                            allow_glued_hyphens=True,
                         )
                         if res is None:
                             continue

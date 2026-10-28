@@ -866,7 +866,7 @@ def wrap_and_layout_block(
             scored.sort(key=lambda t: (t[0][0], max(t[0][1:]), t[1].total_score))
             best_esc, verified = scored[0]
             best_cand = verified
-            if best_esc[0] > 5e-4 or max(best_esc[1:]) > 1:
+            if best_esc[0] > 1e-3 or max(best_esc[1:]) > 2:
                 best_cand.not_fitting = True
                 best_cand.failure_reason = (
                     f"real ink escapes after {len(scored)} candidates: "

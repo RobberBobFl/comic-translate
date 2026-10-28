@@ -79,13 +79,16 @@ def test_glued_phrase_hyphenation():
                           for pref, suff in splits)
 
     # Opt-out flag disables splits inside glued phrases only
-    import os
     os.environ["CT_SMART_GLUED_HYPHENS"] = "0"
     try:
         assert get_syllable_hyphenations("и отполировать") == []
         assert get_syllable_hyphenations("отполировать") != []
     finally:
         os.environ.pop("CT_SMART_GLUED_HYPHENS", None)
+
+    # Strict ladder steps keep historical behaviour; the fallback pass opts in.
+    assert get_syllable_hyphenations("и отполировать", allow_glued=False) == []
+    assert get_syllable_hyphenations("и отполировать", allow_glued=True) != []
 
 
 def test_hyphen_tier_is_recorded():
