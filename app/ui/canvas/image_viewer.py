@@ -874,6 +874,12 @@ class ImageViewer(QGraphicsView):
         # toolbar dropdown) still reports the saved value.
         item.apply_spacing()
 
+        # Smart items reserve their first-line ink overhang (Ё dots / Й breve /
+        # outline) in the drawing area, otherwise Qt clips it at document top.
+        # Done last so the pad matches the final loaded layout.
+        if getattr(properties, "smart_layout", False):
+            item.refresh_smart_ink_pad()
+
         # Update the item
         item.update()
 

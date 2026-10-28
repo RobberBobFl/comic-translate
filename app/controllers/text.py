@@ -1758,6 +1758,10 @@ class TextController:
                         pass
                 if v_margin > 0:
                     set_center_v_margin(text_item.document(), v_margin)
+                # The pad was measured while the item still had the previous
+                # wrap/margin; re-measure on the final smart layout (also
+                # clears it when the block fell back to legacy).
+                text_item.refresh_smart_ink_pad()
                 text_item.update()
             finally:
                 self._suspend_text_command = False

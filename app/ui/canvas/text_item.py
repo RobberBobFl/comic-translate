@@ -4,7 +4,7 @@ from PySide6.QtGui import QFont, QCursor, QColor, \
      QTextCharFormat, QTextBlockFormat, QTextCursor, QPainter, QPen, QTextFormat, \
      QFontMetricsF, QFontDatabase, QFontInfo
 from PySide6.QtCore import Qt, QRectF, Signal, QPointF
-import math, copy
+import math, copy, os
 from dataclasses import dataclass
 from enum import Enum
 from .text.vertical_layout import VerticalTextDocumentLayout
@@ -24,6 +24,58 @@ FAUX_BOLD_MIN_PX = 0.1
 # Regular request". Invalidated by invalidate_faux_bold_cache() whenever
 # application fonts are installed at runtime.
 _BOLD_FACE_CACHE: dict = {}
+
+
+def smart_ink_pad_enabled() -> bool:
+    """Whether Smart Layout items reserve their ink overhang in boundingRect().
+
+    Default on. CT_SMART_INK_PAD=0 restores the old drawing area (the document
+    box alone), where Qt clips the Ё dots / Й breve ink and the outline.
+    """
+    value = os.environ.get("CT_SMART_INK_PAD", "1").strip()
+    return value not in ("0", "false", "False", "")
+
+
+def smart_ink_pad_content_frame() -> bool:
+    """Whether the smart pad keeps the dashed frame on the text box.
+
+    Default 'grown': the dashed selection frame follows the padded drawing
+    area, so the reserved ink sits inside it. CT_SMART_INK_PAD_FRAME=content
+    keeps the old frame on the text box; the ink then shows outside it.
+    """
+    value = os.environ.get("CT_SMART_INK_PAD_FRAME", "grown").strip().lower()
+    return value == "content"
+
+
+def measure_smart_ink_pad(item) -> float:
+    """Pixels the first line's ink (outline included) rises above the document box.
+
+    Smart items are NoWrap with a zero document margin, so QGraphicsTextItem's
+    boundingRect starts at the line-box top. In this font the glyph ink (Ё dots,
+    Й breve, even plain caps) and the outline reach above that line, and Qt
+    clips painting and the item cache at boundingRect. The pad only grows the
+    drawing area: the document origin, item pos and glyph pixels do not move.
+    """
+    if getattr(item, "vertical", False):
+        return 0.0
+    doc = item.document()
+    block = doc.firstBlock()
+    layout = block.layout() if block.isValid() else None
+    if layout is None or layout.lineCount() == 0:
+        return 0.0
+    line = layout.lineAt(0)
+    start = line.textStart()
+    text = block.text()[start:start + line.textLength()]
+    if not text.strip():
+        return 0.0
+    font = QFont(item.font_family, max(1, int(round(item.font_size))))
+    font.setBold(bool(item.bold))
+    font.setItalic(bool(item.italic))
+    metrics = QFontMetricsF(font)
+    overhang = -metrics.tightBoundingRect(text).top() - line.ascent()
+    outline = float(item.outline_width) if getattr(item, "outline", False) else 0.0
+    pad = overhang + outline + 1.0  # +1 px covers antialiasing/rounding
+    return float(math.ceil(pad)) if pad > 0 else 0.0
 
 
 def invalidate_faux_bold_cache() -> None:
@@ -148,6 +200,14 @@ class TextBlockItem(QGraphicsTextItem):
         # (not on the document) like letter/word spacing, and snapshotted by
         # TextFormatCommand's __dict__ copy for undo/redo.
         self.curvature = 0.0
+        # Extra drawing area (all sides) reserved around the document box of a
+        # Smart Layout item so the ink above the first line is not clipped.
+        # Measured by refresh_smart_ink_pad(); 0 for legacy/manual items.
+        self._smart_ink_pad = 0.0
+        # While set, boundingRect() reports the plain document box. Used only
+        # around super().paint() so Qt draws the dashed border on the text box
+        # (CT_SMART_INK_PAD_FRAME=content) instead of on the padded area.
+        self._paint_unpadded = False
 
         self.layout = None
         self.vertical = False
@@ -299,6 +359,7 @@ class TextBlockItem(QGraphicsTextItem):
         # update_text_format sets the default font, but letter/word spacing must
         # be applied on top of it to affect the layout metrics.
         self.apply_spacing()
+        self.refresh_smart_ink_pad()
 
     def apply_spacing(self):
         """Apply letter_spacing/word_spacing to the document.
@@ -371,6 +432,7 @@ class TextBlockItem(QGraphicsTextItem):
         if not self.textCursor().hasSelection():
             self.font_size = font_size
         self.update_text_format('size', font_size)
+        self.refresh_smart_ink_pad()
 
     def update_text_width(self):
         width = self.document().size().width()
@@ -679,10 +741,43 @@ class TextBlockItem(QGraphicsTextItem):
 
     def boundingRect(self) -> QRectF:
         rect = super().boundingRect()
-        pad = self._curvature_pad(rect)
+        if self._paint_unpadded:
+            return rect
+        pad = max(self._curvature_pad(rect), self._smart_ink_pad_value())
         if pad <= 0:
             return rect
         return rect.adjusted(-pad, -pad, pad, pad)
+
+    def _smart_ink_pad_value(self) -> float:
+        if not getattr(self, "_is_smart_layout", False) or not smart_ink_pad_enabled():
+            return 0.0
+        return float(getattr(self, "_smart_ink_pad", 0.0) or 0.0)
+
+    def _content_frame_only(self) -> bool:
+        """True when the pad is active but the dashed frame stays on the text box."""
+        return (self._smart_ink_pad_value() > 0
+                and smart_ink_pad_content_frame()
+                and not self._curvature_active())
+
+    def refresh_smart_ink_pad(self) -> None:
+        """Re-measure the first-line ink overhang and resize the drawing area.
+
+        Runs on smart items only; a no-op (and clears a stale pad) elsewhere
+        or when CT_SMART_INK_PAD=0.
+        """
+        pad = 0.0
+        if (getattr(self, "_is_smart_layout", False)
+                and smart_ink_pad_enabled()
+                and not getattr(self, "vertical", False)):
+            try:
+                pad = measure_smart_ink_pad(self)
+            except Exception:
+                pad = 0.0
+        if abs(pad - float(getattr(self, "_smart_ink_pad", 0.0) or 0.0)) < 1e-9:
+            return
+        self.prepareGeometryChange()
+        self._smart_ink_pad = pad
+        self.update()
 
     def set_curvature(self, value):
         value = max(-100.0, min(100.0, float(value or 0.0)))
@@ -734,6 +829,19 @@ class TextBlockItem(QGraphicsTextItem):
         option: QStyleOptionGraphicsItem, 
         widget: QWidget = None
     ):
+
+        if self._content_frame_only():
+            # Padded drawing area, but the dashed border stays on the text box:
+            # make boundingRect() report the plain document box while Qt draws
+            # (it uses the virtual call only for the selection border).
+            self._draw_selection_outlines(
+                painter, lambda p, doc: doc.drawContents(p))
+            self._paint_unpadded = True
+            try:
+                super().paint(painter, option, widget)
+            finally:
+                self._paint_unpadded = False
+            return
 
         if self._curvature_active():
             try:
@@ -1074,6 +1182,8 @@ class TextBlockItem(QGraphicsTextItem):
         self.set_line_spacing(self.line_spacing)
         self.update_text_width()
         self.set_alignment(self.alignment)
+        # Text and font may have changed the first-line ink overhang.
+        self.refresh_smart_ink_pad()
 
     def apply_block_attributes(self):
         """Apply only block-level attributes (line spacing, alignment, width).
@@ -1267,6 +1377,7 @@ class TextBlockItem(QGraphicsTextItem):
         new_text = self.toPlainText()
         self.text_changed.emit(new_text)
         self.update_outlines()
+        self.refresh_smart_ink_pad()
 
     def mouseMoveEvent(self, event):
         # Resize/rotate/move logic is now handled by EventHandler and QGraphicsView
