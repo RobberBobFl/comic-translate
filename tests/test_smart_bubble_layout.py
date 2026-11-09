@@ -516,7 +516,7 @@ def test_gui_on_blk_rendered_smart_layout(app):
     item = items[0]
     assert item.toPlainText() == "Тестовый\nтекст"
     assert getattr(item, "_is_smart_layout", False) is True
-    assert item.document().defaultTextOption().wrapMode() == QTextOption.WrapMode.NoWrap
+    assert item.document().defaultTextOption().wrapMode() == QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere
     assert item.pos().x() == 45.0
     assert item.pos().y() == 55.0
 

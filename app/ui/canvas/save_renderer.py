@@ -57,11 +57,10 @@ class ImageSaveRenderer:
 
             if getattr(text_props, "smart_layout", False):
                 # Same state ImageViewer.add_text_item restores: a smart item is
-                # NoWrap with no document margin. Without it the saved image
-                # would re-wrap and sit 4 px lower than the canvas render.
+                # WordWrap with no document margin and safety padding.
                 text_item._is_smart_layout = True
                 opt = text_item.document().defaultTextOption()
-                opt.setWrapMode(QtGui.QTextOption.WrapMode.NoWrap)
+                opt.setWrapMode(QtGui.QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
                 text_item.document().setDefaultTextOption(opt)
                 text_item.document().setDocumentMargin(0.0)
 

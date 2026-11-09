@@ -267,12 +267,12 @@ class TextController:
                 text_item._is_smart_layout = True
                 try:
                     opt = text_item.document().defaultTextOption()
-                    opt.setWrapMode(QTextOption.WrapMode.NoWrap)
+                    opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
                     text_item.document().setDefaultTextOption(opt)
                     text_item.document().setDocumentMargin(0.0)
                 except Exception as e:
                     import logging
-                    logging.getLogger(__name__).warning("Failed to set NoWrap on smart text item: %s", e)
+                    logging.getLogger(__name__).warning("Failed to set WrapAtWordBoundaryOrAnywhere on smart text item: %s", e)
             text_item.set_plain_text(text)
             text_item._render_box = (bx, by, bw, bh)
         except Exception as e:
@@ -1751,7 +1751,7 @@ class TextController:
                 if is_smart:
                     try:
                         opt = text_item.document().defaultTextOption()
-                        opt.setWrapMode(QTextOption.WrapMode.NoWrap)
+                        opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
                         text_item.document().setDefaultTextOption(opt)
                         text_item.document().setDocumentMargin(0.0)
                     except Exception:

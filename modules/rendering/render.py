@@ -770,7 +770,7 @@ def wrap_and_layout_block(
                 if not clean:
                     return (1.0, 0, 0, 0, 0)
                 widths = [measure_fn(l, cand.font_size) for l in clean]
-                item_w = max(widths) + 4.0
+                item_w = max(widths) * 1.03 + 8.0
                 if (not is_shared and getattr(blk, "bubble_xyxy", None) is not None
                         and bubble_center_mode == "bbox"):
                     bx1v, by1v, bx2v, by2v = [float(v) for v in blk.bubble_xyxy[:4]]
@@ -815,7 +815,7 @@ def wrap_and_layout_block(
                 )
                 ti_v.document().setDocumentMargin(0.0)
                 opt_v = ti_v.document().defaultTextOption()
-                opt_v.setWrapMode(QTextOption.WrapMode.NoWrap)
+                opt_v.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
                 ti_v.document().setDefaultTextOption(opt_v)
                 ti_v.set_plain_text(text_v)
                 ti_v.setTextWidth(item_w)
@@ -905,7 +905,7 @@ def wrap_and_layout_block(
             target_cx = cx_full
             target_cy = cy_full
 
-        item_width = max_line_w + 4.0
+        item_width = max_line_w * 1.03 + 8.0
         pos_x = target_cx - item_width / 2.0
 
         effective_family = font_family.strip() if isinstance(font_family, str) and font_family.strip() else QApplication.font().family()
@@ -959,7 +959,7 @@ def wrap_and_layout_block(
             )
             ti.document().setDocumentMargin(0.0)
             opt_d = ti.document().defaultTextOption()
-            opt_d.setWrapMode(QTextOption.WrapMode.NoWrap)
+            opt_d.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
             ti.document().setDefaultTextOption(opt_d)
             ti.set_plain_text(rendered_text)
             ti.setTextWidth(item_width)

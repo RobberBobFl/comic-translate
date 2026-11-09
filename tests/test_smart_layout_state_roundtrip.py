@@ -156,7 +156,7 @@ def _add_page(viewer, layouts):
         if layout["is_smart"]:
             item._is_smart_layout = True
             opt = item.document().defaultTextOption()
-            opt.setWrapMode(QTextOption.WrapMode.NoWrap)
+            opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
             item.document().setDefaultTextOption(opt)
             item.document().setDocumentMargin(0.0)
         item.set_plain_text(layout["rendered"])
@@ -255,7 +255,7 @@ def test_smart_page_leave_return_keeps_every_block_in_place(app, smart_page):
     for item in reloaded.text_items:
         assert item._is_smart_layout is True
         assert item.document().defaultTextOption().wrapMode() == \
-            QTextOption.WrapMode.NoWrap
+            QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere
         assert item.document().documentMargin() == pytest.approx(0.0)
 
 

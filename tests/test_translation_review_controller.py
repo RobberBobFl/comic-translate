@@ -48,12 +48,21 @@ class FakeMain(QtCore.QObject):
         self.webtoon_mode = False
         self.curr_tblock = None
         self.page_list = FakePageList()
+        self.selected_pages = [PAGE]
+        self.semi_auto_mode = False
         self.dirty = False
         self.applied_to_canvas = []
         self.text_ctrl = FakeTextCtrl(self)
 
     def mark_project_dirty(self):
         self.dirty = True
+
+    def get_selected_page_paths(self):
+        # Mirrors ComicTranslate.get_selected_page_paths: semi-auto mode works
+        # on every page, manual mode on the page-list selection.
+        if self.semi_auto_mode:
+            return list(self.image_files)
+        return [p for p in self.selected_pages if p in self.image_files]
 
 
 def _make_blk(text, translation, xyxy=(10, 10, 100, 40), angle=0.0):

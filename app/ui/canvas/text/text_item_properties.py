@@ -12,10 +12,10 @@ FRAME_MARGIN_BASE = 4.0
 
 
 def smart_state_persist_enabled() -> bool:
-    """Whether Smart Layout item state (NoWrap + zero document margin) is saved.
+    """Whether Smart Layout item state (zero document margin) is saved.
 
     Default on. CT_SMART_LAYOUT_PERSIST=0 restores the pre-fix behaviour where
-    a reloaded smart item came back as a WordWrap item with the default margin.
+    a reloaded smart item came back with the default margin.
     """
     value = os.environ.get("CT_SMART_LAYOUT_PERSIST", "1").strip()
     return value not in ("0", "false", "False", "")
@@ -80,7 +80,7 @@ class TextItemProperties:
     # Empty string for legacy projects that predate this field.
     block_id: str = ""
 
-    # Smart Layout lays the text out with NoWrap and a zero document margin.
+    # Smart Layout lays the text out with a zero document margin and safety padding.
     # That state is what keeps the text box stable across a page switch, so it
     # travels with the saved item. Old files have no such key and load as
     # regular WordWrap items, exactly as before.

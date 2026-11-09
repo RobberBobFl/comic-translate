@@ -821,7 +821,7 @@ class ImageViewer(QGraphicsView):
         if getattr(properties, "smart_layout", False):
             item._is_smart_layout = True
             opt = item.document().defaultTextOption()
-            opt.setWrapMode(QtGui.QTextOption.WrapMode.NoWrap)
+            opt.setWrapMode(QtGui.QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
             item.document().setDefaultTextOption(opt)
             item.document().setDocumentMargin(0.0)
 
