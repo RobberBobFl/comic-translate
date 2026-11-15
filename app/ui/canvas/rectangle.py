@@ -87,34 +87,46 @@ class MoveableRectItem(QGraphicsRectItem):
 
             super().contextMenuEvent(event)
     
-    def move_item(self, local_pos: QtCore.QPointF, last_local_pos: QtCore.QPointF):
-        delta = self.mapToParent(local_pos) - self.mapToParent(last_local_pos)
+    def move_by(self, dx: float, dy: float):
+        delta = QtCore.QPointF(dx, dy)
         new_pos = self.pos() + delta
-        
+
         # Calculate the bounding rect of the rotated rectangle in scene coordinates
         scene_rect = self.mapToScene(self.boundingRect())
         bounding_rect = scene_rect.boundingRect()
-        
-        # Get constraint bounds - use parent if available, otherwise use scene rect
+
+        # Get constraint bounds - use parent if available, otherwise view bounds
+        parent_rect = None
         if self.parentItem():
             parent_rect = self.parentItem().boundingRect()
         else:
-            # In webtoon mode or when no parent, use scene bounds
-            scene_rect = self.scene().sceneRect()
-            parent_rect = scene_rect
-        
+            scene = self.scene()
+            if scene and scene.views():
+                view = scene.views()[0]
+                if hasattr(view, 'webtoon_mode') and view.webtoon_mode:
+                    parent_rect = scene.sceneRect()
+                elif hasattr(view, 'photo') and view.hasPhoto():
+                    parent_rect = view.photo.boundingRect()
+
         # Constrain the movement
-        if bounding_rect.left() + delta.x() < parent_rect.left():
-            new_pos.setX(self.pos().x() - (bounding_rect.left() - parent_rect.left()))
-        elif bounding_rect.right() + delta.x() > parent_rect.right():
-            new_pos.setX(self.pos().x() + parent_rect.right() - bounding_rect.right())
-        
-        if bounding_rect.top() + delta.y() < parent_rect.top():
-            new_pos.setY(self.pos().y() - (bounding_rect.top() - parent_rect.top()))
-        elif bounding_rect.bottom() + delta.y() > parent_rect.bottom():
-            new_pos.setY(self.pos().y() + parent_rect.bottom() - bounding_rect.bottom())
-        
+        if parent_rect and not parent_rect.isNull():
+            if bounding_rect.width() <= parent_rect.width():
+                if bounding_rect.left() + delta.x() < parent_rect.left():
+                    new_pos.setX(self.pos().x() - (bounding_rect.left() - parent_rect.left()))
+                elif bounding_rect.right() + delta.x() > parent_rect.right():
+                    new_pos.setX(self.pos().x() + parent_rect.right() - bounding_rect.right())
+
+            if bounding_rect.height() <= parent_rect.height():
+                if bounding_rect.top() + delta.y() < parent_rect.top():
+                    new_pos.setY(self.pos().y() - (bounding_rect.top() - parent_rect.top()))
+                elif bounding_rect.bottom() + delta.y() > parent_rect.bottom():
+                    new_pos.setY(self.pos().y() + parent_rect.bottom() - bounding_rect.bottom())
+
         self.setPos(new_pos)
+
+    def move_item(self, local_pos: QtCore.QPointF, last_local_pos: QtCore.QPointF):
+        delta = self.mapToParent(local_pos) - self.mapToParent(last_local_pos)
+        self.move_by(delta.x(), delta.y())
 
     def init_resize(self, scene_pos: QPointF):
         self.resizing = True

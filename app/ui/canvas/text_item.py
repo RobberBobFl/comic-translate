@@ -1239,6 +1239,11 @@ class TextBlockItem(QGraphicsTextItem):
             super().mousePressEvent(event)
 
     def keyPressEvent(self, event):
+        if not self.editing_mode and event.key() in (
+            Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down
+        ):
+            event.ignore()
+            return
 
         if self.editing_mode and self.vertical:
             key = event.key()
@@ -1523,36 +1528,48 @@ class TextBlockItem(QGraphicsTextItem):
             scene_pos.x() - self.center_scene_pos.x()
         ))
 
-    def move_item(self, local_pos: QPointF, last_local_pos: QPointF):
-        delta = self.mapToParent(local_pos) - self.mapToParent(last_local_pos)
+    def move_by(self, dx: float, dy: float):
+        delta = QPointF(dx, dy)
         new_pos = self.pos() + delta
-        
+
         # Calculate the bounding rect of the rotated rectangle in scene
         # coordinates. The tight selection rect: the arc slack in
         # boundingRect() would stop the text pad-short of the page edge.
         scene_rect = self.mapToScene(self.selectionRect())
         bounding_rect = scene_rect.boundingRect()
-        
+
         # Get constraint bounds
         parent_rect = None
-        
-        # Check if we're in webtoon mode by looking for the lazy webtoon manager
-        scene = self.scene()
-        if scene and scene.views():
-            parent_rect = scene.sceneRect()
-        
+        if self.parentItem():
+            parent_rect = self.parentItem().boundingRect()
+        else:
+            scene = self.scene()
+            if scene and scene.views():
+                view = scene.views()[0]
+                if hasattr(view, 'webtoon_mode') and view.webtoon_mode:
+                    parent_rect = scene.sceneRect()
+                elif hasattr(view, 'photo') and view.hasPhoto():
+                    parent_rect = view.photo.boundingRect()
+
         # Constrain the movement
-        if bounding_rect.left() + delta.x() < parent_rect.left():
-            new_pos.setX(self.pos().x() - (bounding_rect.left() - parent_rect.left()))
-        elif bounding_rect.right() + delta.x() > parent_rect.right():
-            new_pos.setX(self.pos().x() + parent_rect.right() - bounding_rect.right())
-        
-        if bounding_rect.top() + delta.y() < parent_rect.top():
-            new_pos.setY(self.pos().y() - (bounding_rect.top() - parent_rect.top()))
-        elif bounding_rect.bottom() + delta.y() > parent_rect.bottom():
-            new_pos.setY(self.pos().y() + parent_rect.bottom() - bounding_rect.bottom())
-        
+        if parent_rect and not parent_rect.isNull():
+            if bounding_rect.width() <= parent_rect.width():
+                if bounding_rect.left() + delta.x() < parent_rect.left():
+                    new_pos.setX(self.pos().x() - (bounding_rect.left() - parent_rect.left()))
+                elif bounding_rect.right() + delta.x() > parent_rect.right():
+                    new_pos.setX(self.pos().x() + parent_rect.right() - bounding_rect.right())
+
+            if bounding_rect.height() <= parent_rect.height():
+                if bounding_rect.top() + delta.y() < parent_rect.top():
+                    new_pos.setY(self.pos().y() - (bounding_rect.top() - parent_rect.top()))
+                elif bounding_rect.bottom() + delta.y() > parent_rect.bottom():
+                    new_pos.setY(self.pos().y() + parent_rect.bottom() - bounding_rect.bottom())
+
         self.setPos(new_pos)
+
+    def move_item(self, local_pos: QPointF, last_local_pos: QPointF):
+        delta = self.mapToParent(local_pos) - self.mapToParent(last_local_pos)
+        self.move_by(delta.x(), delta.y())
 
     def rotate_item(self, scene_pos):
         self.setTransformOriginPoint(self.boundingRect().center())

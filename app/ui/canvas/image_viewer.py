@@ -7,9 +7,9 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QGraphicsView, QGraphicsPixmapItem, QGraphicsScene
 from PySide6.QtCore import Signal, Qt, QRectF, QPointF
 
-from .text_item import TextBlockItem
+from .text_item import TextBlockItem, TextBlockState
 from .text.text_item_properties import TextItemProperties, set_center_v_margin
-from .rectangle import MoveableRectItem
+from .rectangle import MoveableRectItem, RectState
 from .rotate_cursor import RotateHandleCursors
 from .drawing_manager import DrawingManager
 from .webtoons.webtoon_manager import LazyWebtoonManager
@@ -104,6 +104,12 @@ class ImageViewer(QGraphicsView):
         self.reading_order_mode = False
         self.reading_order_overlay = None
         self.reading_order_selected_rect: MoveableRectItem = None
+
+        # Arrow key nudging state
+        self._nudge_old_states: dict = {}
+        self._nudge_timer = QtCore.QTimer(self)
+        self._nudge_timer.setSingleShot(True)
+        self._nudge_timer.timeout.connect(self.commit_nudge)
 
     # Properties to maintain public API
     @property
@@ -337,7 +343,29 @@ class ImageViewer(QGraphicsView):
         self._space_pan_prev_drag_mode = None
         self.apply_tool_cursor()
 
+    def commit_nudge(self):
+        if hasattr(self, "_nudge_timer") and self._nudge_timer.isActive():
+            self._nudge_timer.stop()
+        if not getattr(self, "_nudge_old_states", None):
+            return
+        old_states = self._nudge_old_states
+        self._nudge_old_states = {}
+
+        for item, old_state in old_states.items():
+            if isinstance(item, TextBlockItem):
+                new_state = TextBlockState.from_item(item)
+                if new_state != old_state:
+                    item.change_undo.emit(old_state, new_state)
+            elif isinstance(item, MoveableRectItem):
+                new_state = RectState.from_item(item)
+                if new_state != old_state:
+                    item.signals.change_undo.emit(old_state, new_state)
+
     def keyPressEvent(self, event: QtGui.QKeyEvent):
+        if (event.key() == Qt.Key.Key_Z and
+                (event.modifiers() & Qt.KeyboardModifier.ControlModifier)):
+            self.commit_nudge()
+
         if (event.key() == Qt.Key.Key_Space and not event.isAutoRepeat()
                 and event.modifiers() in (Qt.KeyboardModifier.NoModifier,
                                           Qt.KeyboardModifier.KeypadModifier)):
@@ -354,6 +382,56 @@ class ImageViewer(QGraphicsView):
             reason = self._space_pan_block_reason()
             if reason:
                 logger.info("Space ignored (pan blocked): %s", reason)
+
+        arrow_keys = {
+            Qt.Key.Key_Left: (-1.0, 0.0),
+            Qt.Key.Key_Right: (1.0, 0.0),
+            Qt.Key.Key_Up: (0.0, -1.0),
+            Qt.Key.Key_Down: (0.0, 1.0),
+        }
+        key = event.key()
+        modifiers = event.modifiers()
+        has_forbidden_modifier = bool(
+            modifiers & (
+                Qt.KeyboardModifier.ControlModifier
+                | Qt.KeyboardModifier.AltModifier
+                | Qt.KeyboardModifier.MetaModifier
+            )
+        )
+        if key in arrow_keys and not has_forbidden_modifier:
+            selected_text_items = self.get_selected_text_items()
+            selected_rects = self.get_selected_rectangles()
+
+            if not any(item.editing_mode for item in selected_text_items):
+                if selected_text_items or selected_rects:
+                    event.accept()
+
+                    current_selected = set(selected_text_items) | set(selected_rects)
+                    if self._nudge_old_states and set(self._nudge_old_states.keys()) != current_selected:
+                        self.commit_nudge()
+
+                    step = 10.0 if (modifiers & Qt.KeyboardModifier.ShiftModifier) else 1.0
+                    base_dx, base_dy = arrow_keys[key]
+                    dx = base_dx * step
+                    dy = base_dy * step
+
+                    if not self._nudge_old_states:
+                        self._nudge_old_states = {}
+                    for item in selected_text_items:
+                        if item not in self._nudge_old_states:
+                            self._nudge_old_states[item] = TextBlockState.from_item(item)
+                    for item in selected_rects:
+                        if item not in self._nudge_old_states:
+                            self._nudge_old_states[item] = RectState.from_item(item)
+
+                    for item in selected_text_items:
+                        item.move_by(dx, dy)
+                    for item in selected_rects:
+                        item.move_by(dx, dy)
+
+                    self._nudge_timer.start(400)
+                    return
+
         super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event: QtGui.QKeyEvent):
@@ -365,6 +443,7 @@ class ImageViewer(QGraphicsView):
         super().keyReleaseEvent(event)
 
     def focusOutEvent(self, event):
+        self.commit_nudge()
         super().focusOutEvent(event)
         self._stop_space_pan()
 

@@ -82,6 +82,8 @@ class ShortcutController:
     def _undo(self) -> None:
         if not self._workspace_is_active() or self._is_text_input_focused():
             return
+        if hasattr(self.main, "image_viewer") and hasattr(self.main.image_viewer, "commit_nudge"):
+            self.main.image_viewer.commit_nudge()
         stack = self.main.undo_group.activeStack()
         if stack is not None and stack.canUndo():
             self.main.undo_group.undo()
@@ -99,6 +101,8 @@ class ShortcutController:
     def _redo(self) -> None:
         if not self._workspace_is_active() or self._is_text_input_focused():
             return
+        if hasattr(self.main, "image_viewer") and hasattr(self.main.image_viewer, "commit_nudge"):
+            self.main.image_viewer.commit_nudge()
         stack = self.main.undo_group.activeStack()
         if stack is not None and stack.canRedo():
             self.main.undo_group.redo()

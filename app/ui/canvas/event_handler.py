@@ -18,6 +18,8 @@ class EventHandler:
     # Main Event Handlers
 
     def handle_mouse_press(self, event: QtGui.QMouseEvent):
+        self.viewer.commit_nudge()
+
         # Hold-Space pan: everything is delegated to QGraphicsView's
         # ScrollHandDrag so no tool (brush/box/eyedropper/...) fires.
         if self.viewer.space_pan_active:
@@ -559,17 +561,19 @@ class EventHandler:
             sel_item.rotating = False
             sel_item.center_scene_pos = None
             sel_item.rot_handle = None
-            if self.dragged_item:
-                self.dragged_item = None
+            self.dragged_item = None
+            self.last_scene_pos = None
 
             if isinstance(sel_item, TextBlockItem) and sel_item.old_state:
                 new_state = TextBlockState.from_item(sel_item)
                 if new_state != sel_item.old_state:
                     sel_item.change_undo.emit(sel_item.old_state, new_state)
+                sel_item.old_state = None
             elif isinstance(sel_item, MoveableRectItem) and sel_item.old_state:
                 new_state = RectState.from_item(sel_item)
                 if new_state != sel_item.old_state:
                     sel_item.signals.change_undo.emit(sel_item.old_state, new_state)
+                sel_item.old_state = None
 
             # Reset cursor after resize/rotate operation
             self.viewer.apply_tool_cursor()
