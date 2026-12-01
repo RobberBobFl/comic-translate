@@ -81,11 +81,38 @@ def export_psd_pages(
 	return output_folder
 
 
+def _set_layer_full_fill(layer: Any) -> None:
+	"""PhotoshopAPI 0.9.x defaults layer.fill (iOpa) to 0.0; ensure 100% fill opacity."""
+	if layer is None:
+		return
+	if hasattr(layer, "fill"):
+		try:
+			layer.fill = 1.0
+		except Exception:
+			pass
+
+
+def _get_render_dpi() -> float:
+	"""Return Qt's logical DPI so PSD point sizes match on-canvas pixel rendering."""
+	try:
+		app = QtGui.QGuiApplication.instance()
+		if app is not None:
+			screen = app.primaryScreen()
+			if screen is not None:
+				dpi = float(screen.logicalDotsPerInch())
+				if dpi > 0:
+					return dpi
+	except Exception:
+		pass
+	return 96.0
+
+
 def _write_page_psd(page: PsdPageData, out_path: str) -> None:
 	image = _ensure_rgb_uint8(page.rgb_image)
 	height, width, _ = image.shape
+	render_dpi = _get_render_dpi()
 	doc = psapi.LayeredFile_8bit(psapi.enum.ColorMode.rgb, width, height)
-	doc.dpi = 300.0
+	doc.dpi = render_dpi
 
 	# PhotoshopAPI add_layer() puts first-added at top of the stack.
 	# Desired visual order (top→bottom): Editable Text → Inpaint Patches → Raw Image
@@ -93,20 +120,23 @@ def _write_page_psd(page: PsdPageData, out_path: str) -> None:
 	# Editable Text group (topmost)
 	text_items = page.viewer_state.get("text_items_state", []) or []
 	text_group = psapi.GroupLayer_8bit("Editable Text")
+	_set_layer_full_fill(text_group)
 	doc.add_layer(text_group)
 	for idx, text_state in enumerate(text_items, start=1):
 		try:
-			text_layer = _build_text_layer(text_state, idx)
+			text_layer = _build_text_layer(text_state, idx, render_dpi=render_dpi)
 		except Exception:
 			logger.exception("Failed to build text layer %d", idx)
 			text_layer = None
 		if text_layer is not None:
+			_set_layer_full_fill(text_layer)
 			text_group.add_layer(doc, text_layer)
 		else:
 			logger.warning("Text layer %d returned None", idx)
 
 	# Inpaint Patches group (middle)
 	patch_group = psapi.GroupLayer_8bit("Inpaint Patches")
+	_set_layer_full_fill(patch_group)
 	doc.add_layer(patch_group)
 	for idx, patch in enumerate(page.patches, start=1):
 		try:
@@ -115,6 +145,7 @@ def _write_page_psd(page: PsdPageData, out_path: str) -> None:
 			logger.exception("Failed to build patch layer %d", idx)
 			patch_layer = None
 		if patch_layer is not None:
+			_set_layer_full_fill(patch_layer)
 			patch_group.add_layer(doc, patch_layer)
 		else:
 			logger.warning("Patch %d returned None", idx)
@@ -128,6 +159,7 @@ def _write_page_psd(page: PsdPageData, out_path: str) -> None:
 		pos_x=width / 2,
 		pos_y=height / 2,
 	)
+	_set_layer_full_fill(base_layer)
 	doc.add_layer(base_layer)
 
 	# Force Photoshop to re-render all text layers on open
@@ -159,7 +191,7 @@ def _build_patch_layer(patch: dict[str, Any], index: int) -> Any | None:
 		logger.warning("Patch %d: no image data available", index)
 		return None
 
-	patch_img = _ensure_rgb_uint8(patch_img)
+	patch_img = _ensure_rgba_or_rgb_uint8(patch_img)
 	ph, pw, _ = patch_img.shape
 	# PhotoshopAPI positions layers by center, so offset by half dimensions
 	return psapi.ImageLayer_8bit(
@@ -172,16 +204,20 @@ def _build_patch_layer(patch: dict[str, Any], index: int) -> Any | None:
 	)
 
 
-def _build_text_layer(state: dict[str, Any], index: int) -> Any | None:
+def _build_text_layer(state: dict[str, Any], index: int, render_dpi: float = 96.0) -> Any | None:
 	props = TextItemProperties.from_dict(state)
 	plain_text, style_runs, paragraph_runs, doc_margin = _extract_text_runs(props)
 	if not plain_text:
 		logger.warning("Text %d: empty plain_text, skipping", index)
 		return None
 
+	scale = _float_or_default(getattr(props, "scale", 1.0), 1.0)
+	if scale <= 0:
+		scale = 1.0
+
 	pos_x, pos_y = props.position
-	box_width = float(props.width) if props.width else 0.0
-	box_height = float(props.height) if props.height else 0.0
+	box_width = float(props.width) * scale if props.width else 0.0
+	box_height = float(props.height) * scale if props.height else 0.0
 	base_font, default_faux_bold, default_faux_italic = _resolve_postscript_font_and_faux(
 		props.font_family or "Arial",
 		bool(props.bold),
@@ -189,21 +225,44 @@ def _build_text_layer(state: dict[str, Any], index: int) -> Any | None:
 	)
 
 	# Qt's QTextDocument applies a documentMargin that pads text inward from the
-	# bounding rect. Photoshop has no such padding, so we shift the origin by that
-	# margin and shrink the box accordingly so text placement matches the app canvas.
-	pos_x = float(pos_x) + doc_margin
-	pos_y = float(pos_y) + doc_margin
+	# bounding rect (0.0 for smart_layout items). Photoshop has no such padding,
+	# so we shift the origin by that margin and shrink the box accordingly.
+	margin_scaled = doc_margin * scale
+	pos_x = float(pos_x) + margin_scaled
+	pos_y = float(pos_y) + margin_scaled
 	if box_width > 0:
-		box_width = max(0.0, box_width - 2.0 * doc_margin)
+		box_width = max(0.0, box_width - 2.0 * margin_scaled)
 	if box_height > 0:
-		box_height = max(0.0, box_height - 2.0 * doc_margin)
+		box_height = max(0.0, box_height - 2.0 * margin_scaled)
+
+	v_margin = _float_or_default(getattr(props, "v_margin", 0.0), 0.0)
+	if not props.vertical and abs(v_margin) > 1e-6:
+		v_margin_scaled = v_margin * scale
+		pos_y += v_margin_scaled
+		if box_height > 0:
+			box_height = max(0.0, box_height - v_margin_scaled)
+
+	if abs(scale - 1.0) > 1e-6:
+		style_runs = [
+			TextStyleRun(
+				start=r.start,
+				end=r.end,
+				font=r.font,
+				font_size=r.font_size * scale,
+				fill_color=r.fill_color,
+				bold=r.bold,
+				italic=r.italic,
+				underline=r.underline,
+			)
+			for r in style_runs
+		]
 
 	# TextLayer position_x/position_y use top-left coordinates (no center offset)
 	layer = psapi.TextLayer_8bit(
 		layer_name=f"Text {index}",
 		text=plain_text,
 		font=base_font,
-		font_size=float(props.font_size),
+		font_size=float(props.font_size) * scale,
 		fill_color=_to_argb_floats(props.text_color),
 		position_x=pos_x,
 		position_y=pos_y,
@@ -217,14 +276,14 @@ def _build_text_layer(state: dict[str, Any], index: int) -> Any | None:
 	text_u16_length = _u16_len(plain_text)
 	text_cxx_length = text_u16_length + 1
 
-	outline_spans = _extract_outline_spans(props, text_cxx_length)
-	_apply_default_text_style(layer, props, None, default_faux_bold, default_faux_italic)
+	outline_spans = _extract_outline_spans(props, text_cxx_length, scale=scale)
+	_apply_default_text_style(layer, props, None, default_faux_bold, default_faux_italic, render_dpi=render_dpi, scale=scale)
 
-	applied_ranges = _apply_style_runs(layer, style_runs, outline_spans, props)
+	applied_ranges = _apply_style_runs(layer, style_runs, outline_spans, props, render_dpi=render_dpi, scale=scale)
 	if not applied_ranges:
 		fallback_outline = _find_full_document_outline(outline_spans, text_cxx_length)
 		if fallback_outline is not None:
-			_apply_default_text_style(layer, props, fallback_outline, default_faux_bold, default_faux_italic)
+			_apply_default_text_style(layer, props, fallback_outline, default_faux_bold, default_faux_italic, render_dpi=render_dpi, scale=scale)
 
 	_apply_paragraph_styles(layer, paragraph_runs, props)
 	# Apply text direction after style/paragraph edits.
@@ -248,8 +307,10 @@ def _extract_text_runs(props: TextItemProperties) -> tuple[str, list[TextStyleRu
 		return "", [], [], 4.0
 
 	doc = QtGui.QTextDocument()
+	if getattr(props, "smart_layout", False):
+		doc.setDocumentMargin(0.0)
 	doc.setHtml(html_value)
-	doc_margin = doc.documentMargin()
+	doc_margin = 0.0 if getattr(props, "smart_layout", False) else doc.documentMargin()
 
 	plain_text = doc.toPlainText().replace("\u2028", "\n").replace("\u2029", "\n").replace("\r\n", "\n").replace("\r", "\n")
 	if not plain_text:
@@ -448,6 +509,8 @@ def _apply_style_runs(
 	runs: list[TextStyleRun],
 	outline_spans: list[OutlineStyleSpan],
 	props: TextItemProperties,
+	render_dpi: float = 96.0,
+	scale: float = 1.0,
 ) -> bool:
 	if not runs:
 		return False
@@ -462,7 +525,7 @@ def _apply_style_runs(
 				editor = style_range(int(segment.start), int(segment.end))
 			except Exception:
 				continue
-			_apply_editor_style(editor, segment, segment_outline, props)
+			_apply_editor_style(editor, segment, segment_outline, props, render_dpi=render_dpi, scale=scale)
 	return True
 
 
@@ -512,21 +575,21 @@ def _outline_for_index(index: int, outline_spans: list[OutlineStyleSpan]) -> Out
 	return active
 
 
-def _extract_outline_spans(props: TextItemProperties, text_len: int) -> list[OutlineStyleSpan]:
+def _extract_outline_spans(props: TextItemProperties, text_len: int, scale: float = 1.0) -> list[OutlineStyleSpan]:
 	if text_len <= 0:
 		return []
 
 	outlines = getattr(props, "selection_outlines", None) or []
 	spans: list[OutlineStyleSpan] = []
 	for raw_outline in outlines:
-		span = _parse_outline_span(raw_outline, text_len)
+		span = _parse_outline_span(raw_outline, text_len, scale=scale)
 		if span is not None:
 			spans.append(span)
 
 	return spans
 
 
-def _parse_outline_span(raw_outline: Any, text_len: int) -> OutlineStyleSpan | None:
+def _parse_outline_span(raw_outline: Any, text_len: int, scale: float = 1.0) -> OutlineStyleSpan | None:
 	if raw_outline is None:
 		return None
 
@@ -542,7 +605,7 @@ def _parse_outline_span(raw_outline: Any, text_len: int) -> OutlineStyleSpan | N
 	try:
 		start_i = max(0, int(start))
 		end_i = min(int(end), int(text_len))
-		width_f = float(width)
+		width_f = float(width) * scale
 	except Exception:
 		return None
 
@@ -592,6 +655,8 @@ def _apply_default_text_style(
 	outline_span: OutlineStyleSpan | None,
 	default_faux_bold: bool,
 	default_faux_italic: bool,
+	render_dpi: float = 96.0,
+	scale: float = 1.0,
 ) -> None:
 	style_all = getattr(layer, "style_all", None)
 	if not callable(style_all):
@@ -610,13 +675,13 @@ def _apply_default_text_style(
 		start=0,
 		end=0,
 		font=default_font,
-		font_size=float(props.font_size),
+		font_size=float(props.font_size) * scale,
 		fill_color=_to_argb_floats(props.text_color),
 		bold=default_faux_bold,
 		italic=default_faux_italic,
 		underline=bool(props.underline),
 	)
-	_apply_editor_style(editor, default_run, outline_span, props)
+	_apply_editor_style(editor, default_run, outline_span, props, render_dpi=render_dpi, scale=scale)
 
 
 def _apply_editor_style(
@@ -624,6 +689,8 @@ def _apply_editor_style(
 	run: TextStyleRun,
 	outline_span: OutlineStyleSpan | None,
 	props: TextItemProperties,
+	render_dpi: float = 96.0,
+	scale: float = 1.0,
 ) -> None:
 	_set_if_exists(editor, "set_font", str(run.font or ""))
 	_set_if_exists(editor, "set_font_size", float(run.font_size))
@@ -640,10 +707,21 @@ def _apply_editor_style(
 		font.setItalic(True)
 
 	fm = QtGui.QFontMetricsF(font)
-	base_line_height = fm.lineSpacing()
+	line_spacing_mult = _float_or_default(getattr(props, "line_spacing", 1.2), 1.2)
+	if line_spacing_mult <= 0:
+		line_spacing_mult = 1.2
+	# QFontMetricsF.lineSpacing() is in pixels at render_dpi; convert to PSD points.
+	dpi_scale = 72.0 / render_dpi if render_dpi > 0 else 1.0
+	leading_pt = fm.lineSpacing() * line_spacing_mult * dpi_scale
 
 	_set_if_exists(editor, "set_auto_leading", False)
-	_set_if_exists(editor, "set_leading", base_line_height)
+	_set_if_exists(editor, "set_leading", leading_pt)
+
+	letter_spacing = _float_or_default(getattr(props, "letter_spacing", 0.0), 0.0)
+	if abs(letter_spacing) > 1e-6:
+		font_size_px = max(1.0, float(run.font_size) * (render_dpi / 72.0))
+		tracking = int(round((letter_spacing * scale / font_size_px) * 1000.0))
+		_set_if_exists(editor, "set_tracking", tracking)
 
 	has_outline = outline_span is not None
 	_set_if_exists(editor, "set_stroke_flag", has_outline)
@@ -943,6 +1021,15 @@ def _ensure_rgb_uint8(image: np.ndarray) -> np.ndarray:
 		img = img[:, :, :3]
 	if img.shape[2] != 3:
 		raise ValueError("Expected an RGB image array with 3 channels")
+	return img
+
+
+def _ensure_rgba_or_rgb_uint8(image: np.ndarray) -> np.ndarray:
+	img = np.asarray(image)
+	if img.dtype != np.uint8:
+		img = np.clip(img, 0, 255).astype(np.uint8)
+	if img.ndim != 3 or img.shape[2] not in (3, 4):
+		raise ValueError("Expected an RGB or RGBA image array with shape (H, W, 3|4)")
 	return img
 
 
