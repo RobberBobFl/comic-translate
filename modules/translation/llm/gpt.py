@@ -91,6 +91,7 @@ class GPTTranslation(BaseLLMTranslation):
             "temperature": self.temperature,
             "max_completion_tokens": self.max_tokens,
             "top_p": self.top_p,
+            "stream": True,
         }
 
         payload.update(
@@ -100,34 +101,108 @@ class GPTTranslation(BaseLLMTranslation):
         )
 
         return self._make_api_request(payload, headers)
-    
+
+    @staticmethod
+    def _extract_delta_text(value) -> str:
+        if isinstance(value, str):
+            return value
+        if isinstance(value, list):
+            parts = []
+            for item in value:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+                elif isinstance(item, str):
+                    parts.append(item)
+            return "".join(parts)
+        return ""
+
+    def _parse_sse_response(self, response) -> tuple[str, str | None]:
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        finish_reason: str | None = None
+
+        for raw_line in response.iter_lines(decode_unicode=False):
+            if not raw_line:
+                continue
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if not data_str:
+                continue
+            if data_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(chunk, dict):
+                continue
+
+            if chunk.get("error"):
+                raise RuntimeError(f"API stream error: {json.dumps(chunk['error'], ensure_ascii=False)}")
+
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            choice = choices[0]
+            if not isinstance(choice, dict):
+                continue
+            if choice.get("finish_reason") is not None:
+                finish_reason = choice["finish_reason"]
+
+            delta = choice.get("delta") or choice.get("message") or {}
+            if not isinstance(delta, dict):
+                continue
+
+            text_piece = self._extract_delta_text(delta.get("content"))
+            if text_piece:
+                content_parts.append(text_piece)
+
+            reasoning_piece = self._extract_delta_text(delta.get("reasoning_content"))
+            if reasoning_piece:
+                reasoning_parts.append(reasoning_piece)
+
+        content = "".join(content_parts)
+        if not content and reasoning_parts:
+            content = "".join(reasoning_parts)
+            logger.warning(
+                "LLM returned empty 'content'; fell back to 'reasoning_content'."
+            )
+        return content, finish_reason
+
     def _make_api_request(self, payload, headers):
         """
-        Make API request and process response
+        Make API request and process response (SSE stream or JSON fallback).
         """
+        use_stream = bool(payload.get("stream"))
         try:
-            response = requests.post(
+            with requests.post(
                 f"{self.api_base_url}/chat/completions",
                 headers=headers,
                 data=json.dumps(payload),
-                timeout=self.timeout
-            )
-            
-            response.raise_for_status()
-            response_data = response.json()
+                timeout=self.timeout,
+                stream=use_stream,
+            ) as response:
+                response.raise_for_status()
+                content_type = (response.headers.get("content-type") or "").lower()
 
-            choice = response_data["choices"][0]
-            message = choice.get("message", {})
-            content = message.get("content")
-            if not content:
-                # Reasoning models may put the answer elsewhere / leave content empty.
-                content = message.get("reasoning_content") or ""
-                if message.get("reasoning_content"):
-                    logger.warning(
-                        "LLM returned empty 'content'; fell back to 'reasoning_content'."
-                    )
+                if use_stream and "text/event-stream" in content_type:
+                    content, finish_reason = self._parse_sse_response(response)
+                else:
+                    response_data = response.json()
+                    choice = response_data["choices"][0]
+                    message = choice.get("message", {})
+                    content = message.get("content")
+                    if not content:
+                        # Reasoning models may put the answer elsewhere / leave content empty.
+                        content = message.get("reasoning_content") or ""
+                        if message.get("reasoning_content"):
+                            logger.warning(
+                                "LLM returned empty 'content'; fell back to 'reasoning_content'."
+                            )
+                    finish_reason = choice.get("finish_reason")
 
-            finish_reason = choice.get("finish_reason")
             if finish_reason == "length":
                 logger.warning(
                     "LLM response was truncated (finish_reason='length'). "
@@ -141,6 +216,6 @@ class GPTTranslation(BaseLLMTranslation):
                 try:
                     error_details = e.response.json()
                     error_msg += f" - {json.dumps(error_details)}"
-                except:
+                except Exception:
                     error_msg += f" - Status code: {e.response.status_code}"
             raise RuntimeError(error_msg)
