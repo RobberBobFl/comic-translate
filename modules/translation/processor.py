@@ -3,6 +3,7 @@ import numpy as np
 from ..utils.textblock import TextBlock
 from .base import LLMTranslation
 from .factory import TranslationFactory
+from .llm.base import BaseLLMTranslation
 
 
 class Translator:
@@ -113,11 +114,23 @@ class Translator:
         """
         if self.is_llm_engine:
             # LLM translators need image and extra context
+            kwargs = {
+                "context_blocks": context_blocks,
+                "batch_size": batch_size,
+                "scene_description": scene_description,
+                "scene_block_metadata": scene_block_metadata,
+            }
+            if isinstance(self.engine, BaseLLMTranslation):
+                ctrl = getattr(self.main_page, "webtoon_ctrl", None)
+                kwargs["is_webtoon"] = (
+                    bool(getattr(self.main_page, "webtoon_strip", False))
+                    and getattr(ctrl, "_stitch_choice", None) == "light"
+                )
             return self.engine.translate(
-                blk_list, image, extra_context,
-                context_blocks=context_blocks, batch_size=batch_size,
-                scene_description=scene_description,
-                scene_block_metadata=scene_block_metadata,
+                blk_list,
+                image,
+                extra_context,
+                **kwargs,
             )
         else:
             # Text-based translators only need the text blocks

@@ -1,4 +1,5 @@
 from typing import Any
+import contextvars
 import logging
 import time
 import numpy as np
@@ -22,6 +23,10 @@ SINGLE_BATCH_MAX_BLOCKS = 8
 CHUNK_ATTEMPTS = 3
 CHUNK_RETRY_DELAY = 1.5
 
+_CURRENT_IS_WEBTOON: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_current_is_webtoon", default=False
+)
+
 
 class _TranslationSlot:
     """Write target for set_texts_from_json used to validate a chunk response.
@@ -38,7 +43,11 @@ class _TranslationSlot:
 
 class BaseLLMTranslation(LLMTranslation):
     """Base class for LLM-based translation engines with shared functionality."""
-    
+
+    MAX_PAGE_SIDE = 1024
+    WEBTOON_MAX_WIDTH = 768
+    WEBTOON_ASPECT_RATIO = 2.5
+
     def __init__(self):
         self.source_lang = None
         self.target_lang = None
@@ -81,6 +90,7 @@ class BaseLLMTranslation(LLMTranslation):
         batch_size: int = None,
         scene_description: str = None,
         scene_block_metadata: dict | None = None,
+        is_webtoon: bool = False,
     ) -> tuple[list[TextBlock], bool]:
         """
         Translate text blocks using LLM.
@@ -113,40 +123,44 @@ class BaseLLMTranslation(LLMTranslation):
         failed_blocks = 0
         last_error = None
 
-        for index, chunk in enumerate(chunks):
-            # Only the first request of a page carries the image: later chunks
-            # would pay the full image cost again for the same page.
-            chunk_image = image if index == 0 else None
-            global_offset = sum(len(c) for c in chunks[:index])
-            try:
-                translations = self._translate_chunk(
-                    chunk,
-                    chunk_image,
-                    extra_context,
-                    system_prompt,
-                    window,
-                    scene_description,
-                    scene_block_metadata,
-                    global_offset=global_offset,
-                )
-            except InsufficientCreditsException:
-                raise
-            except Exception as e:
-                last_error = e
-                translations = None
-                logger.exception("Translation chunk %d/%d failed", index + 1, len(chunks))
+        token = _CURRENT_IS_WEBTOON.set(bool(is_webtoon))
+        try:
+            for index, chunk in enumerate(chunks):
+                # Only the first request of a page carries the image: later chunks
+                # would pay the full image cost again for the same page.
+                chunk_image = image if index == 0 else None
+                global_offset = sum(len(c) for c in chunks[:index])
+                try:
+                    translations = self._translate_chunk(
+                        chunk,
+                        chunk_image,
+                        extra_context,
+                        system_prompt,
+                        window,
+                        scene_description,
+                        scene_block_metadata,
+                        global_offset=global_offset,
+                    )
+                except InsufficientCreditsException:
+                    raise
+                except Exception as e:
+                    last_error = e
+                    translations = None
+                    logger.exception("Translation chunk %d/%d failed", index + 1, len(chunks))
 
-            if translations is None:
-                failed_blocks += len(chunk)
-                continue
+                if translations is None:
+                    failed_blocks += len(chunk)
+                    continue
 
-            for blk, translation in zip(chunk, translations):
-                blk.translation = translation
+                for blk, translation in zip(chunk, translations):
+                    blk.translation = translation
 
-            translated_chunks += 1
-            if window_size:
-                window.extend(get_context_entries(chunk))
-                del window[:-window_size]
+                translated_chunks += 1
+                if window_size:
+                    window.extend(get_context_entries(chunk))
+                    del window[:-window_size]
+        finally:
+            _CURRENT_IS_WEBTOON.reset(token)
 
         if translated_chunks == 0:
             # Nothing came through: surface the original API error (auth,
@@ -424,19 +438,61 @@ class BaseLLMTranslation(LLMTranslation):
         """
         pass
 
-    def encode_image(self, image: np.ndarray, ext=".jpg"):
+    @classmethod
+    def _prepare_image(cls, image: np.ndarray, is_webtoon: bool = False) -> np.ndarray:
+        """Downscale oversized page images before encoding for LLM context.
+
+        Ordinary pages are capped on their longest side (``MAX_PAGE_SIDE``).
+        Lightweight stitched webtoons—and tall strips caught by
+        ``WEBTOON_ASPECT_RATIO``—are capped only on width
+        (``WEBTOON_MAX_WIDTH``) so their height scales proportionally.
+        """
+        if image is None or not hasattr(image, "shape") or len(image.shape) < 2:
+            return image
+        height, width = image.shape[:2]
+        if height <= 0 or width <= 0:
+            return image
+
+        use_webtoon_width = is_webtoon or (height > width * cls.WEBTOON_ASPECT_RATIO)
+        if use_webtoon_width:
+            if width <= cls.WEBTOON_MAX_WIDTH:
+                return image
+            scale = cls.WEBTOON_MAX_WIDTH / width
+        else:
+            longest_side = max(height, width)
+            if longest_side <= cls.MAX_PAGE_SIDE:
+                return image
+            scale = cls.MAX_PAGE_SIDE / longest_side
+
+        resized_width = max(1, int(round(width * scale)))
+        resized_height = max(1, int(round(height * scale)))
+        logger.debug(
+            "Resizing LLM input image %dx%d -> %dx%d (webtoon_width=%s)",
+            width,
+            height,
+            resized_width,
+            resized_height,
+            use_webtoon_width,
+        )
+        return imk.resize(image, (resized_width, resized_height))
+
+    def encode_image(self, image: np.ndarray, ext=".jpg", is_webtoon: bool | None = None):
         """
         Encode CV2/numpy image directly to base64 string using cv2.imencode.
         
         Args:
             image: Numpy array representing the image
             ext: Extension/format to encode the image as (".png" by default for higher quality)
+            is_webtoon: Optional override for webtoon width-only resizing
                 
         Returns:
             Tuple of (Base64 encoded string, mime_type)
         """
+        webtoon_flag = _CURRENT_IS_WEBTOON.get() if is_webtoon is None else bool(is_webtoon)
+        prepared = self._prepare_image(image, is_webtoon=webtoon_flag)
+
         # Direct encoding from numpy/cv2 format to bytes
-        buffer = imk.encode_image(image, ext.lstrip('.'), quality=85)
+        buffer = imk.encode_image(prepared, ext.lstrip('.'), quality=85)
         
         # Convert to base64
         img_str = base64.b64encode(buffer).decode('utf-8')
